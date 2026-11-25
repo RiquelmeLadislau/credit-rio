@@ -1,0 +1,6 @@
+{
+  "name": "CrediCell — Sistema de Crediário",
+  "description": "Sistema completo de crediário para loja de celulares com catálogo de aparelhos, simulador de financiamento, gestão de clientes, controle de parcelas, dashboard financeiro e relatórios em PDF e Excel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
