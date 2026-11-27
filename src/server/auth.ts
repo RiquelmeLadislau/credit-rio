@@ -104,18 +104,33 @@ export function verifySessionToken(token: string): { role: string; exp: number }
   }
 }
 
-export function getAuthStatus(): { configured: boolean; envManaged: boolean; storeName: string } {
+export function verifyEnvRecoveryKey(candidate: string): boolean {
+  const envKey = process.env.ADMIN_RECOVERY_KEY?.trim();
+  if (!envKey) return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(envKey).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function getAuthStatus(): {
+  configured: boolean;
+  envManaged: boolean;
+  storeName: string;
+  hasRecoveryKey: boolean;
+} {
   const db = getDb();
   const row = db
-    .prepare('SELECT password_hash, store_name FROM admin_config WHERE id = 1')
-    .get() as { password_hash: string; store_name: string } | undefined;
+    .prepare('SELECT password_hash, recovery_hash, store_name FROM admin_config WHERE id = 1')
+    .get() as { password_hash: string; recovery_hash: string | null; store_name: string } | undefined;
 
   const envManaged = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
   const configured = envManaged || Boolean(row?.password_hash);
+  const hasRecoveryKey = Boolean(row?.recovery_hash || process.env.ADMIN_RECOVERY_KEY?.trim());
   return {
     configured,
     envManaged,
     storeName: row?.store_name ?? 'CrediCell Celulares',
+    hasRecoveryKey,
   };
 }
 
@@ -162,6 +177,104 @@ export function authenticateAdmin(password: string): string | null {
 
   logAudit(db, 'LOGIN', 'seguranca', null, 'Acesso administrativo autenticado.');
   return createSessionToken('admin');
+}
+
+export function generateAdminRecoveryKey(): string {
+  const db = getDb();
+  const envManaged = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  if (envManaged) {
+    throw new Error('A senha de administrador é gerenciada pela variável de ambiente ADMIN_PASSCODE.');
+  }
+
+  const row = db.prepare('SELECT id FROM admin_config WHERE id = 1').get();
+  if (!row) {
+    throw new Error('Configure a senha administrativa primeiro.');
+  }
+
+  const rawHex = crypto.randomBytes(6).toString('hex').toUpperCase();
+  const formattedKey = `CRED-${rawHex.slice(0, 4)}-${rawHex.slice(4, 8)}-${rawHex.slice(8, 12)}`;
+  const recoveryHash = hashPassword(formattedKey);
+  const now = new Date().toISOString();
+
+  db.prepare('UPDATE admin_config SET recovery_hash = ?, updated_at = ? WHERE id = 1').run(recoveryHash, now);
+  logAudit(db, 'CHAVE_RECUPERACAO', 'seguranca', 1, 'Nova chave de recuperação administrativa gerada.');
+  return formattedKey;
+}
+
+export function resetAdminPassword(params: {
+  currentPassword?: string;
+  recoveryKey?: string;
+  newPassword: string;
+}): { token: string; error?: never } | { token?: never; error: string; status: number } {
+  const envManaged = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  if (envManaged) {
+    return {
+      error: 'A senha é gerenciada pela variável de ambiente ADMIN_PASSCODE.',
+      status: 400,
+    };
+  }
+
+  const nextPassword = params.newPassword.trim();
+  if (nextPassword.length < 4) {
+    return {
+      error: 'A nova senha deve ter pelo menos 4 caracteres.',
+      status: 400,
+    };
+  }
+
+  const db = getDb();
+  const row = db
+    .prepare('SELECT password_hash, recovery_hash FROM admin_config WHERE id = 1')
+    .get() as { password_hash: string; recovery_hash: string | null } | undefined;
+
+  if (!row) {
+    return { error: 'Sistema ainda não inicializado.', status: 400 };
+  }
+
+  const currentCandidate = params.currentPassword?.trim() ?? '';
+  const recoveryCandidate = params.recoveryKey?.trim() ?? '';
+
+  let verified = false;
+  let methodLabel = '';
+
+  if (currentCandidate) {
+    verified = verifyPassword(currentCandidate, row.password_hash);
+    methodLabel = 'senha atual';
+  } else if (recoveryCandidate) {
+    const matchesEnv = verifyEnvRecoveryKey(recoveryCandidate);
+    const matchesDb = Boolean(
+      row.recovery_hash && verifyPassword(recoveryCandidate.toUpperCase(), row.recovery_hash),
+    );
+    verified = matchesEnv || matchesDb;
+    methodLabel = 'chave de recuperação';
+  } else {
+    return {
+      error: 'Informe a senha atual ou uma chave de recuperação válida.',
+      status: 400,
+    };
+  }
+
+  if (!verified) {
+    return {
+      error: currentCandidate
+        ? 'Senha atual incorreta.'
+        : 'Chave de recuperação inválida.',
+      status: 401,
+    };
+  }
+
+  const newHash = hashPassword(nextPassword);
+  const now = new Date().toISOString();
+  db.prepare('UPDATE admin_config SET password_hash = ?, updated_at = ? WHERE id = 1').run(newHash, now);
+  logAudit(
+    db,
+    'REDEFINICAO_SENHA',
+    'seguranca',
+    1,
+    `Senha administrativa redefinida no acesso inicial utilizando ${methodLabel}.`,
+  );
+
+  return { token: createSessionToken('admin') };
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {

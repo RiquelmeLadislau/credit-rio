@@ -6,6 +6,7 @@ import {
   FileSpreadsheet,
   LogOut,
   Menu,
+  Package,
   Plus,
   ShieldCheck,
   Smartphone,
@@ -18,13 +19,14 @@ import { CatalogView } from './components/CatalogView';
 import { ClientsView } from './components/ClientsView';
 import { DashboardView } from './components/DashboardView';
 import { InstallmentsView } from './components/InstallmentsView';
+import { ProductsView } from './components/ProductsView';
 import { ReportsView } from './components/ReportsView';
 import { SecurityView } from './components/SecurityView';
 import { SimulatorView } from './components/SimulatorView';
 import { ThemeToggle } from './components/ThemeToggle';
 import { ToastContainer } from './components/ToastContainer';
 import { useTheme } from './hooks/useTheme';
-import type { ClientSummaryRow, DashboardData, Device, Installment } from './shared/types';
+import type { ClientSummaryRow, DashboardData, Device, Installment, Product } from './shared/types';
 import {
   dismissToast,
   enqueueToast,
@@ -39,6 +41,7 @@ import {
 type NavTab =
   | 'dashboard'
   | 'catalog'
+  | 'products'
   | 'simulator'
   | 'clients'
   | 'installments'
@@ -55,6 +58,7 @@ const NAV_GROUPS: Array<{
       { id: 'dashboard', label: 'Visão Geral', subtitle: 'Resumo financeiro e cobranças do mês', icon: BarChart3 },
       { id: 'simulator', label: 'Nova Venda', subtitle: 'Simulador de crediário e fechamento', icon: Calculator },
       { id: 'catalog', label: 'Aparelhos', subtitle: 'Catálogo de celulares e estoque', icon: Smartphone },
+      { id: 'products', label: 'Produtos', subtitle: 'Acessórios, peças e controle de estoque', icon: Package },
       { id: 'clients', label: 'Clientes', subtitle: 'Cadastro, CPF e ficha individual', icon: Users },
       { id: 'installments', label: 'Parcelas', subtitle: 'Recebimentos, baixas e recibos', icon: CalendarCheck },
     ],
@@ -90,6 +94,7 @@ export default function App() {
 
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
   const [clients, setClients] = useState<ClientSummaryRow[]>([]);
   const [installments, setInstallments] = useState<Installment[]>([]);
   const [loadingData, setLoadingData] = useState(false);
@@ -160,14 +165,16 @@ export default function App() {
   const loadAllData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [dashData, devData, cliData, instData] = await Promise.all([
+      const [dashData, devData, prodData, cliData, instData] = await Promise.all([
         apiRequest<DashboardData>('/api/dashboard'),
         apiRequest<Device[]>('/api/devices'),
+        apiRequest<Product[]>('/api/products'),
         apiRequest<ClientSummaryRow[]>('/api/clients'),
         apiRequest<Installment[]>('/api/installments'),
       ]);
       setDashboard(dashData);
       setDevices(devData);
+      setProducts(prodData);
       setClients(cliData);
       setInstallments(instData);
     } catch (err) {
@@ -207,6 +214,7 @@ export default function App() {
   function handleLogout() {
     setAuthToken(null);
     setToasts([]);
+    setActiveTab('dashboard');
     setAuthStatus((prev) => ({ ...prev, authenticated: false }));
   }
 
@@ -372,6 +380,14 @@ export default function App() {
                     setSimulatorDeviceId(device.id);
                     setActiveTab('simulator');
                   }}
+                  onNotify={notify}
+                />
+              )}
+
+              {activeTab === 'products' && (
+                <ProductsView
+                  products={products}
+                  onRefresh={loadAllData}
                   onNotify={notify}
                 />
               )}

@@ -177,6 +177,7 @@ function initializeSchema(db: DbLike): void {
     CREATE TABLE IF NOT EXISTS admin_config (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       password_hash TEXT NOT NULL,
+      recovery_hash TEXT,
       store_name TEXT NOT NULL DEFAULT 'CrediCell Celulares',
       updated_at TEXT NOT NULL
     );
@@ -196,6 +197,22 @@ function initializeSchema(db: DbLike): void {
       cost_price REAL NOT NULL DEFAULT 0,
       stock_qty INTEGER NOT NULL DEFAULT 0,
       photo_url TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS products (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL,
+      brand TEXT NOT NULL,
+      sku TEXT,
+      cash_price REAL NOT NULL,
+      cost_price REAL NOT NULL DEFAULT 0,
+      stock_qty INTEGER NOT NULL DEFAULT 0,
+      min_stock INTEGER NOT NULL DEFAULT 3,
+      photo_url TEXT,
+      description TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -271,6 +288,11 @@ function initializeSchema(db: DbLike): void {
       created_at TEXT NOT NULL
     );
   `);
+
+  const adminCols = db.prepare('PRAGMA table_info(admin_config)').all() as Array<{ name: string }>;
+  if (!adminCols.some((c) => c.name === 'recovery_hash')) {
+    db.exec('ALTER TABLE admin_config ADD COLUMN recovery_hash TEXT;');
+  }
 
   seedDatabaseIfEmpty(db);
 }

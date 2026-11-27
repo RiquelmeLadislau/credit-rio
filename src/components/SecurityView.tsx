@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Database, Download, HardDriveDownload, KeyRound, Shield } from 'lucide-react';
+import { Check, Copy, Database, Download, HardDriveDownload, KeyRound, Shield } from 'lucide-react';
 import { apiRequest, downloadProtectedFile } from '../api/client';
 import type { AuditLog } from '../shared/types';
 import { formatDateBR } from '../shared/validators';
@@ -26,6 +26,9 @@ export function SecurityView({ storeName, envManaged, onStoreNameChanged, onNoti
   const [newPassword, setNewPassword] = useState('');
   const [nextStoreName, setNextStoreName] = useState(storeName);
   const [savingPassword, setSavingPassword] = useState(false);
+  const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState('');
+  const [generatingRecovery, setGeneratingRecovery] = useState(false);
+  const [copiedRecovery, setCopiedRecovery] = useState(false);
 
   async function loadSecurityData() {
     try {
@@ -87,6 +90,34 @@ export function SecurityView({ storeName, envManaged, onStoreNameChanged, onNoti
       onNotify((err as Error).message, 'error');
     } finally {
       setSavingPassword(false);
+    }
+  }
+
+  async function handleGenerateRecoveryKey() {
+    setGeneratingRecovery(true);
+    setCopiedRecovery(false);
+    try {
+      const res = await apiRequest<{ recoveryKey: string }>('/api/auth/recovery-key', {
+        method: 'POST',
+      });
+      setGeneratedRecoveryKey(res.recoveryKey);
+      onNotify('Chave de recuperação gerada. Guarde-a em local seguro.');
+      await loadSecurityData();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setGeneratingRecovery(false);
+    }
+  }
+
+  async function handleCopyRecoveryKey() {
+    if (!generatedRecoveryKey) return;
+    try {
+      await navigator.clipboard.writeText(generatedRecoveryKey);
+      setCopiedRecovery(true);
+      setTimeout(() => setCopiedRecovery(false), 2500);
+    } catch {
+      onNotify('Copie a chave manualmente antes de sair desta página.', 'error');
     }
   }
 
@@ -229,6 +260,43 @@ export function SecurityView({ storeName, envManaged, onStoreNameChanged, onNoti
               >
                 {savingPassword ? 'Atualizando...' : 'Atualizar Senha e Nome'}
               </button>
+
+              <div className="border-t border-slate-100 pt-4 dark:border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                      Chave de Recuperação (Menu Inicial)
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Permite refazer a senha no menu inicial caso esqueça a atual.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={generatingRecovery}
+                    onClick={() => void handleGenerateRecoveryKey()}
+                    className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    {generatingRecovery ? 'Gerando...' : 'Gerar Chave de Recuperação'}
+                  </button>
+                </div>
+
+                {generatedRecoveryKey && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 dark:border-teal-500/30 dark:bg-teal-950/35">
+                    <code className="font-mono text-xs font-bold tracking-wider text-teal-900 dark:text-teal-200">
+                      {generatedRecoveryKey}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyRecoveryKey()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-teal-800 shadow-sm hover:bg-teal-50 dark:bg-[#0E1525] dark:text-teal-300"
+                    >
+                      {copiedRecovery ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      <span>{copiedRecovery ? 'Copiada' : 'Copiar'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </form>
           )}
         </section>

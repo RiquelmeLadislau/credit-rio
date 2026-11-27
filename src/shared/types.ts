@@ -27,6 +27,35 @@ export interface Device {
   updated_at: string;
 }
 
+export const PRODUCT_CATEGORIES = [
+  'Capinhas e Proteção',
+  'Películas',
+  'Carregadores e Cabos',
+  'Fones e Áudio',
+  'Smartwatches',
+  'Baterias e Power Banks',
+  'Acessórios Gerais',
+] as const;
+
+export type ProductCategory = (typeof PRODUCT_CATEGORIES)[number];
+export type ProductStockStatus = 'normal' | 'baixo' | 'esgotado';
+
+export interface Product {
+  id: number;
+  name: string;
+  category: string;
+  brand: string;
+  sku: string | null;
+  cash_price: number;
+  cost_price: number;
+  stock_qty: number;
+  min_stock: number;
+  photo_url: string | null;
+  description: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Client {
   id: number;
   full_name: string;

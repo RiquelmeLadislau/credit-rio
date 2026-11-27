@@ -15,9 +15,11 @@ import {
 } from '../shared/validators.js';
 import {
   authenticateAdmin,
+  generateAdminRecoveryKey,
   getAuthStatus,
   hashPassword,
   requireAuth,
+  resetAdminPassword,
   setupFirstAdminPassword,
   verifyPassword,
 } from './auth.js';
@@ -125,6 +127,41 @@ export function createApiApp(): express.Express {
     );
     logAudit(db, 'ALTERACAO_SENHA', 'seguranca', 1, 'Senha administrativa e/ou nome da loja atualizados.');
     res.json({ ok: true, storeName: nextStoreName });
+  });
+
+  app.post('/api/auth/reset-password', (req, res) => {
+    const { currentPassword, recoveryKey, newPassword } = req.body as {
+      currentPassword?: string;
+      recoveryKey?: string;
+      newPassword?: string;
+    };
+
+    if (!newPassword || typeof newPassword !== 'string') {
+      res.status(400).json({ error: 'Informe a nova senha administrativa.' });
+      return;
+    }
+
+    const result = resetAdminPassword({
+      currentPassword: typeof currentPassword === 'string' ? currentPassword : undefined,
+      recoveryKey: typeof recoveryKey === 'string' ? recoveryKey : undefined,
+      newPassword,
+    });
+
+    if (result.error !== undefined) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    res.json({ token: result.token, ...getAuthStatus() });
+  });
+
+  app.post('/api/auth/recovery-key', requireAuth, (_req, res) => {
+    try {
+      const recoveryKey = generateAdminRecoveryKey();
+      res.json({ recoveryKey, ...getAuthStatus() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   // ---------------- DASHBOARD ROUTE ----------------
@@ -426,6 +463,285 @@ export function createApiApp(): express.Express {
 
     db.prepare('DELETE FROM devices WHERE id = ?').run(id);
     logAudit(db, 'EXCLUSAO_APARELHO', 'aparelho', id, `Aparelho ${existing.brand} ${existing.name} excluído.`);
+    res.json({ ok: true });
+  });
+
+  // ---------------- PRODUCTS CATALOG ROUTES ----------------
+  app.get('/api/products', requireAuth, (req, res) => {
+    const db = getDb();
+    const search = String(req.query.search ?? '').trim().toLowerCase();
+    const category = String(req.query.category ?? '').trim();
+
+    const rows = db.prepare('SELECT * FROM products ORDER BY name ASC').all() as Array<{
+      id: number;
+      name: string;
+      category: string;
+      brand: string;
+      sku: string | null;
+      cash_price: number;
+      cost_price: number;
+      stock_qty: number;
+      min_stock: number;
+      photo_url: string | null;
+      description: string | null;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const filtered = rows.filter((p) => {
+      if (category && category !== 'todas' && p.category !== category) return false;
+      if (!search) return true;
+      return (
+        p.name.toLowerCase().includes(search) ||
+        p.brand.toLowerCase().includes(search) ||
+        p.category.toLowerCase().includes(search) ||
+        (p.sku ?? '').toLowerCase().includes(search) ||
+        (p.description ?? '').toLowerCase().includes(search)
+      );
+    });
+    res.json(filtered);
+  });
+
+  app.post('/api/products', requireAuth, (req, res) => {
+    const db = getDb();
+    const {
+      name,
+      category,
+      brand,
+      sku,
+      cash_price,
+      cost_price,
+      stock_qty,
+      min_stock,
+      photo_url,
+      description,
+    } = req.body as Record<string, unknown>;
+
+    const cleanName = String(name ?? '').trim();
+    const cleanCategory = String(category ?? '').trim();
+    const cleanBrand = String(brand ?? '').trim();
+    const cleanSku = String(sku ?? '').trim() || null;
+    const cleanDescription = String(description ?? '').trim() || null;
+    const price = Number(cash_price);
+    const qty = Math.trunc(Number(stock_qty));
+    const parsedMinStock = min_stock !== undefined && min_stock !== null && min_stock !== '' ? Math.trunc(Number(min_stock)) : 3;
+
+    if (!cleanName || !cleanCategory || !cleanBrand) {
+      res.status(400).json({ error: 'Preencha nome do produto, categoria e marca.' });
+      return;
+    }
+    if (!Number.isFinite(price) || price <= 0) {
+      res.status(400).json({ error: 'Informe um preço de venda válido maior que zero.' });
+      return;
+    }
+    if (!Number.isInteger(qty) || qty < 0) {
+      res.status(400).json({ error: 'A quantidade em estoque deve ser zero ou maior.' });
+      return;
+    }
+    if (!Number.isInteger(parsedMinStock) || parsedMinStock < 0) {
+      res.status(400).json({ error: 'O estoque mínimo deve ser zero ou maior.' });
+      return;
+    }
+
+    const parsedCost = Number(cost_price);
+    const finalCost = Number.isFinite(parsedCost) && parsedCost >= 0 && cost_price !== '' && cost_price !== undefined
+      ? round2(parsedCost)
+      : round2(price * 0.6);
+    const safePhoto = isSafeImageSrc(photo_url) ? photo_url.trim() : null;
+
+    const dupName = db
+      .prepare('SELECT id FROM products WHERE LOWER(name) = LOWER(?) AND LOWER(brand) = LOWER(?)')
+      .get(cleanName, cleanBrand);
+    if (dupName) {
+      res.status(409).json({ error: 'Já existe um produto cadastrado com este nome e marca.' });
+      return;
+    }
+    if (cleanSku) {
+      const dupSku = db.prepare('SELECT id FROM products WHERE LOWER(sku) = LOWER(?)').get(cleanSku);
+      if (dupSku) {
+        res.status(409).json({ error: `O código SKU "${cleanSku}" já está vinculado a outro produto.` });
+        return;
+      }
+    }
+
+    const now = new Date().toISOString();
+    const info = db
+      .prepare(
+        `INSERT INTO products (name, category, brand, sku, cash_price, cost_price, stock_qty, min_stock, photo_url, description, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        cleanName,
+        cleanCategory,
+        cleanBrand,
+        cleanSku,
+        round2(price),
+        finalCost,
+        qty,
+        parsedMinStock,
+        safePhoto,
+        cleanDescription,
+        now,
+        now,
+      );
+
+    logAudit(
+      db,
+      'CADASTRO_PRODUTO',
+      'produto',
+      info.lastInsertRowid as number,
+      `${cleanBrand} ${cleanName} (${cleanCategory}) cadastrado com ${qty} un.`,
+    );
+    res.status(201).json(db.prepare('SELECT * FROM products WHERE id = ?').get(info.lastInsertRowid));
+  });
+
+  app.put('/api/products/:id', requireAuth, (req, res) => {
+    const db = getDb();
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Produto não encontrado.' });
+      return;
+    }
+
+    const {
+      name,
+      category,
+      brand,
+      sku,
+      cash_price,
+      cost_price,
+      stock_qty,
+      min_stock,
+      photo_url,
+      description,
+    } = req.body as Record<string, unknown>;
+
+    const cleanName = String(name ?? '').trim();
+    const cleanCategory = String(category ?? '').trim();
+    const cleanBrand = String(brand ?? '').trim();
+    const cleanSku = String(sku ?? '').trim() || null;
+    const cleanDescription = String(description ?? '').trim() || null;
+    const price = Number(cash_price);
+    const qty = Math.trunc(Number(stock_qty));
+    const parsedMinStock = min_stock !== undefined && min_stock !== null && min_stock !== '' ? Math.trunc(Number(min_stock)) : 3;
+
+    if (!cleanName || !cleanCategory || !cleanBrand) {
+      res.status(400).json({ error: 'Preencha nome do produto, categoria e marca.' });
+      return;
+    }
+    if (!Number.isFinite(price) || price <= 0) {
+      res.status(400).json({ error: 'Informe um preço de venda válido maior que zero.' });
+      return;
+    }
+    if (!Number.isInteger(qty) || qty < 0) {
+      res.status(400).json({ error: 'Quantidade em estoque inválida.' });
+      return;
+    }
+    if (!Number.isInteger(parsedMinStock) || parsedMinStock < 0) {
+      res.status(400).json({ error: 'Estoque mínimo inválido.' });
+      return;
+    }
+
+    const parsedCost = Number(cost_price);
+    const finalCost = Number.isFinite(parsedCost) && parsedCost >= 0 && cost_price !== '' && cost_price !== undefined
+      ? round2(parsedCost)
+      : round2(price * 0.6);
+    const safePhoto = isSafeImageSrc(photo_url) ? photo_url.trim() : null;
+
+    const dupName = db
+      .prepare('SELECT id FROM products WHERE LOWER(name) = LOWER(?) AND LOWER(brand) = LOWER(?) AND id != ?')
+      .get(cleanName, cleanBrand, id);
+    if (dupName) {
+      res.status(409).json({ error: 'Outro produto já utiliza este nome e marca.' });
+      return;
+    }
+    if (cleanSku) {
+      const dupSku = db.prepare('SELECT id FROM products WHERE LOWER(sku) = LOWER(?) AND id != ?').get(cleanSku, id);
+      if (dupSku) {
+        res.status(409).json({ error: `O código SKU "${cleanSku}" já pertence a outro produto.` });
+        return;
+      }
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE products
+       SET name = ?, category = ?, brand = ?, sku = ?, cash_price = ?, cost_price = ?, stock_qty = ?, min_stock = ?, photo_url = ?, description = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      cleanName,
+      cleanCategory,
+      cleanBrand,
+      cleanSku,
+      round2(price),
+      finalCost,
+      qty,
+      parsedMinStock,
+      safePhoto,
+      cleanDescription,
+      now,
+      id,
+    );
+
+    logAudit(db, 'EDICAO_PRODUTO', 'produto', id, `${cleanBrand} ${cleanName} atualizado (Estoque: ${qty}).`);
+    res.json(db.prepare('SELECT * FROM products WHERE id = ?').get(id));
+  });
+
+  app.patch('/api/products/:id/stock', requireAuth, (req, res) => {
+    const db = getDb();
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as
+      | { id: number; name: string; brand: string; stock_qty: number }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Produto não encontrado.' });
+      return;
+    }
+
+    const { delta, stock_qty } = req.body as { delta?: unknown; stock_qty?: unknown };
+    let nextQty: number;
+    if (delta !== undefined && delta !== null) {
+      const parsedDelta = Math.trunc(Number(delta));
+      if (!Number.isInteger(parsedDelta) || parsedDelta === 0) {
+        res.status(400).json({ error: 'Informe uma variação de estoque válida.' });
+        return;
+      }
+      nextQty = existing.stock_qty + parsedDelta;
+    } else {
+      nextQty = Math.trunc(Number(stock_qty));
+    }
+
+    if (!Number.isInteger(nextQty) || nextQty < 0) {
+      res.status(400).json({ error: 'O estoque não pode ficar negativo.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare('UPDATE products SET stock_qty = ?, updated_at = ? WHERE id = ?').run(nextQty, now, id);
+    logAudit(
+      db,
+      'AJUSTE_ESTOQUE_PRODUTO',
+      'produto',
+      id,
+      `Estoque de ${existing.brand} ${existing.name} alterado de ${existing.stock_qty} para ${nextQty} un.`,
+    );
+    res.json(db.prepare('SELECT * FROM products WHERE id = ?').get(id));
+  });
+
+  app.delete('/api/products/:id', requireAuth, (req, res) => {
+    const db = getDb();
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT id, name, brand FROM products WHERE id = ?').get(id) as
+      | { id: number; name: string; brand: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Produto não encontrado.' });
+      return;
+    }
+
+    db.prepare('DELETE FROM products WHERE id = ?').run(id);
+    logAudit(db, 'EXCLUSAO_PRODUTO', 'produto', id, `Produto ${existing.brand} ${existing.name} excluído.`);
     res.json({ ok: true });
   });
 
