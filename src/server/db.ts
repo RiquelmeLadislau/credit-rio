@@ -14,12 +14,15 @@ export interface DbLike {
   prepare(sql: string): DbStatement;
 }
 
+const customDataDir = process.env.CREDICELL_DATA_DIR?.trim();
 const isServerless = Boolean(
   process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME,
 );
-const DATA_DIR = isServerless
-  ? path.resolve(os.tmpdir(), 'credicell-data')
-  : path.resolve(process.cwd(), 'data');
+const DATA_DIR = customDataDir
+  ? path.resolve(customDataDir)
+  : isServerless
+    ? path.resolve(os.tmpdir(), 'credicell-data')
+    : path.resolve(process.cwd(), 'data');
 const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const DB_PATH = path.resolve(DATA_DIR, 'crediario.db');
 
