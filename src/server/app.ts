@@ -1,9 +1,9 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
-import express from 'express';
-import { buildDailySeries, buildMonthlySeries } from '../shared/chartSeries';
-import { calculateFinancing, round2 } from '../shared/finance';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { buildDailySeries, buildMonthlySeries } from '../shared/chartSeries.js';
+import { calculateFinancing, round2 } from '../shared/finance.js';
 import {
   cleanCpf,
   cleanDigits,
@@ -12,7 +12,7 @@ import {
   getEffectiveInstallmentStatus,
   getTodayIsoDate,
   isValidCpf,
-} from '../shared/validators';
+} from '../shared/validators.js';
 import {
   authenticateAdmin,
   getAuthStatus,
@@ -20,8 +20,8 @@ import {
   requireAuth,
   setupFirstAdminPassword,
   verifyPassword,
-} from './auth';
-import { getDataPaths, getDb, logAudit } from './db';
+} from './auth.js';
+import { ensureDbInitialized, getDataPaths, getDb, logAudit } from './db.js';
 import {
   buildReportData,
   buildSelectedClientsReportData,
@@ -29,7 +29,7 @@ import {
   generateReportExcel,
   generateReportPdf,
   type ReportType,
-} from './reports';
+} from './reports.js';
 
 function isSafeImageSrc(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -46,8 +46,14 @@ export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
-  // Ensure DB is initialized on startup
-  getDb();
+  app.use('/api', async (_req, _res, next) => {
+    try {
+      await ensureDbInitialized();
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // ---------------- AUTH ROUTES ----------------
   app.get('/api/auth/status', (_req, res) => {
@@ -1213,6 +1219,14 @@ export function createApiApp(): express.Express {
 
   app.use('/api/*', (_req, res) => {
     res.status(404).json({ error: 'Rota da API não encontrada.' });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled API error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Erro interno no servidor.',
+    });
   });
 
   return app;

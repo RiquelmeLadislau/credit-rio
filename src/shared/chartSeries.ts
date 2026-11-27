@@ -1,5 +1,5 @@
-import { round2 } from './finance';
-import type { DailyChartPoint, MonthlyChartPoint } from './types';
+import { round2 } from './finance.js';
+import type { DailyChartPoint, MonthlyChartPoint } from './types.js';
 
 export interface ContractChartRow {
   created_at: string;

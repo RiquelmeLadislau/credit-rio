@@ -2,11 +2,13 @@ import 'dotenv/config';
 import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { createApiApp } from './src/server/app';
+import { createApiApp } from './src/server/app.js';
+import { ensureDbInitialized } from './src/server/db.js';
 
 const PORT = 3000;
 
 async function startServer() {
+  await ensureDbInitialized();
   const app = createApiApp();
 
   // ---------------- VITE / STATIC SERVING ----------------

@@ -1,4 +1,4 @@
-import type { InstallmentStatus } from './types';
+import type { InstallmentStatus } from './types.js';
 
 export function cleanDigits(value: string): string {
   return value.replace(/\D/g, '');

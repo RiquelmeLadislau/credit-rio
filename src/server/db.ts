@@ -1,7 +1,18 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+
+export interface DbStatement {
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+  run(...params: unknown[]): { changes: number; lastInsertRowid: number | bigint };
+}
+
+export interface DbLike {
+  exec(sql: string): void;
+  prepare(sql: string): DbStatement;
+}
 
 const isServerless = Boolean(
   process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME,
@@ -12,19 +23,153 @@ const DATA_DIR = isServerless
 const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const DB_PATH = path.resolve(DATA_DIR, 'crediario.db');
 
-let dbInstance: DatabaseSync | null = null;
+let dbInstance: DbLike | null = null;
+let initPromise: Promise<DbLike> | null = null;
 
 export function getDataPaths() {
   return { DATA_DIR, BACKUP_DIR, DB_PATH };
 }
 
-export function getDb(): DatabaseSync {
-  if (dbInstance) return dbInstance;
+function normalizeSqlParams(params: unknown[]): Array<string | number | Uint8Array | null> {
+  return params.map((p) => {
+    if (p === undefined || p === null) return null;
+    if (typeof p === 'bigint') return Number(p);
+    if (typeof p === 'boolean') return p ? 1 : 0;
+    if (typeof p === 'number' || typeof p === 'string' || p instanceof Uint8Array) return p;
+    return String(p);
+  });
+}
 
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+async function createSqlJsAdapter(dbFilePath: string): Promise<DbLike> {
+  const require = createRequire(import.meta.url);
+  const sqlJsMod = await import('sql.js');
+  const initSqlJs = (sqlJsMod.default ?? sqlJsMod) as (config?: {
+    wasmBinary?: Uint8Array | ArrayBuffer;
+  }) => Promise<{
+    Database: new (data?: ArrayLike<number> | Buffer | null) => {
+      exec(sql: string): unknown[];
+      prepare(sql: string): {
+        bind(values?: unknown[]): boolean;
+        step(): boolean;
+        getAsObject(): Record<string, unknown>;
+        run(values?: unknown[]): void;
+        free(): void;
+      };
+      getRowsModified(): number;
+      export(): Uint8Array;
+    };
+  }>;
 
-  const db = new DatabaseSync(DB_PATH);
+  let wasmBinary: Buffer | undefined;
+  try {
+    const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
+    wasmBinary = fs.readFileSync(wasmPath);
+  } catch {
+    // Fallback to default sql.js resolution if bundled differently
+  }
+
+  const SQL = await initSqlJs(wasmBinary ? { wasmBinary } : undefined);
+  const initialBuffer = fs.existsSync(dbFilePath) ? fs.readFileSync(dbFilePath) : undefined;
+  const rawDb = new SQL.Database(initialBuffer);
+
+  let inTransaction = false;
+  const persist = () => {
+    fs.mkdirSync(path.dirname(dbFilePath), { recursive: true });
+    fs.writeFileSync(dbFilePath, Buffer.from(rawDb.export()));
+  };
+
+  return {
+    exec(sql: string) {
+      const trimmed = sql.trim().toUpperCase();
+      if (trimmed === 'BEGIN' || trimmed === 'BEGIN TRANSACTION') {
+        inTransaction = true;
+        rawDb.exec('BEGIN;');
+        return;
+      }
+      if (trimmed === 'COMMIT') {
+        rawDb.exec('COMMIT;');
+        inTransaction = false;
+        persist();
+        return;
+      }
+      if (trimmed === 'ROLLBACK') {
+        if (inTransaction) {
+          try {
+            rawDb.exec('ROLLBACK;');
+          } catch {
+            // ignore if already rolled back
+          }
+          inTransaction = false;
+        }
+        return;
+      }
+      if (trimmed.startsWith('PRAGMA WAL_CHECKPOINT')) {
+        persist();
+        return;
+      }
+      if (trimmed.startsWith('PRAGMA JOURNAL_MODE')) {
+        return;
+      }
+      rawDb.exec(sql);
+      if (!inTransaction && /\b(CREATE|INSERT|UPDATE|DELETE|ALTER|DROP)\b/i.test(sql)) {
+        persist();
+      }
+    },
+    prepare(sql: string): DbStatement {
+      return {
+        get(...params: unknown[]) {
+          const stmt = rawDb.prepare(sql);
+          try {
+            const bound = normalizeSqlParams(params);
+            if (bound.length > 0) stmt.bind(bound);
+            return stmt.step() ? stmt.getAsObject() : undefined;
+          } finally {
+            stmt.free();
+          }
+        },
+        all(...params: unknown[]) {
+          const stmt = rawDb.prepare(sql);
+          try {
+            const bound = normalizeSqlParams(params);
+            if (bound.length > 0) stmt.bind(bound);
+            const rows: unknown[] = [];
+            while (stmt.step()) {
+              rows.push(stmt.getAsObject());
+            }
+            return rows;
+          } finally {
+            stmt.free();
+          }
+        },
+        run(...params: unknown[]) {
+          const stmt = rawDb.prepare(sql);
+          try {
+            const bound = normalizeSqlParams(params);
+            stmt.run(bound.length > 0 ? bound : undefined);
+          } finally {
+            stmt.free();
+          }
+          const changes = rawDb.getRowsModified();
+          const idStmt = rawDb.prepare('SELECT last_insert_rowid() as id');
+          let lastInsertRowid = 0;
+          try {
+            if (idStmt.step()) {
+              lastInsertRowid = Number(idStmt.getAsObject().id ?? 0);
+            }
+          } finally {
+            idStmt.free();
+          }
+          if (!inTransaction) {
+            persist();
+          }
+          return { changes, lastInsertRowid };
+        },
+      };
+    },
+  };
+}
+
+function initializeSchema(db: DbLike): void {
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA journal_mode = WAL;');
 
@@ -127,13 +272,47 @@ export function getDb(): DatabaseSync {
     );
   `);
 
-  dbInstance = db;
   seedDatabaseIfEmpty(db);
-  return db;
+}
+
+export async function ensureDbInitialized(): Promise<DbLike> {
+  if (dbInstance) return dbInstance;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+
+    let db: DbLike;
+    try {
+      const sqlite = await import('node:sqlite');
+      db = new sqlite.DatabaseSync(DB_PATH) as unknown as DbLike;
+    } catch {
+      db = await createSqlJsAdapter(DB_PATH);
+    }
+
+    initializeSchema(db);
+    dbInstance = db;
+    return db;
+  })();
+
+  try {
+    return await initPromise;
+  } catch (err) {
+    initPromise = null;
+    throw err;
+  }
+}
+
+export function getDb(): DbLike {
+  if (!dbInstance) {
+    throw new Error('Banco de dados ainda não inicializado.');
+  }
+  return dbInstance;
 }
 
 export function logAudit(
-  db: DatabaseSync,
+  db: DbLike,
   action: string,
   entityType: string,
   entityId: string | number | null,
@@ -147,7 +326,7 @@ export function logAudit(
   ).run(action, entityType, entityId !== null ? String(entityId) : null, details, actor, now);
 }
 
-function seedDatabaseIfEmpty(db: DatabaseSync): void {
+function seedDatabaseIfEmpty(db: DbLike): void {
   const auditCount = db.prepare('SELECT COUNT(*) as total FROM audit_logs').get() as { total: number };
   if (auditCount.total > 0) {
     return;
@@ -162,4 +341,3 @@ function seedDatabaseIfEmpty(db: DatabaseSync): void {
     'Sistema',
   );
 }
-

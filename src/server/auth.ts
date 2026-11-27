@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { getDb, logAudit } from './db';
+import { getDb, logAudit } from './db.js';
 
 const RUNTIME_SECRET = crypto.randomBytes(32);
 

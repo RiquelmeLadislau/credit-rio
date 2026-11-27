@@ -1,4 +1,4 @@
-import type { InterestMethod, RateMode } from './types';
+import type { InterestMethod, RateMode } from './types.js';
 
 export interface FinancingInput {
   devicePrice: number;

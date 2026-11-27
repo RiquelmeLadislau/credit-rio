@@ -1,4 +1,4 @@
-import { round2 } from './finance';
+import { round2 } from './finance.js';
 
 export interface ClientConsolidatedMetrics {
   total_contracts: number;

@@ -1,9 +1,9 @@
 import ExcelJS from 'exceljs';
 import PDFDocument from 'pdfkit';
-import { parseValidClientIds, summarizeSelectedClients } from '../shared/clientSelection';
-import { round2 } from '../shared/finance';
-import { formatBRL, formatCpf, formatDateBR, getEffectiveInstallmentStatus } from '../shared/validators';
-import { getDb } from './db';
+import { parseValidClientIds, summarizeSelectedClients } from '../shared/clientSelection.js';
+import { round2 } from '../shared/finance.js';
+import { formatBRL, formatCpf, formatDateBR, getEffectiveInstallmentStatus } from '../shared/validators.js';
+import { getDb } from './db.js';
 
 export type ReportType = 'clientes' | 'vendas' | 'vencidas' | 'receber' | 'lucro' | 'cliente';
 
