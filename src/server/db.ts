@@ -1,8 +1,14 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const isServerless = Boolean(
+  process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME,
+);
+const DATA_DIR = isServerless
+  ? path.resolve(os.tmpdir(), 'credicell-data')
+  : path.resolve(process.cwd(), 'data');
 const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const DB_PATH = path.resolve(DATA_DIR, 'crediario.db');
 
@@ -28,6 +34,11 @@ export function getDb(): DatabaseSync {
       password_hash TEXT NOT NULL,
       store_name TEXT NOT NULL DEFAULT 'CrediCell Celulares',
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS system_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS devices (

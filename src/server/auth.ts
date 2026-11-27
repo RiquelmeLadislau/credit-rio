@@ -9,6 +9,27 @@ function getSigningKey(): Buffer {
   if (envSecret && envSecret.length >= 16) {
     return crypto.createHash('sha256').update(envSecret).digest();
   }
+  try {
+    const db = getDb();
+    const row = db
+      .prepare("SELECT value FROM system_meta WHERE key = 'session_secret'")
+      .get() as { value: string } | undefined;
+    if (row?.value) {
+      return Buffer.from(row.value, 'hex');
+    }
+    const generatedHex = crypto.randomBytes(32).toString('hex');
+    db.prepare("INSERT OR IGNORE INTO system_meta (key, value) VALUES ('session_secret', ?)").run(
+      generatedHex,
+    );
+    const saved = db
+      .prepare("SELECT value FROM system_meta WHERE key = 'session_secret'")
+      .get() as { value: string } | undefined;
+    if (saved?.value) {
+      return Buffer.from(saved.value, 'hex');
+    }
+  } catch {
+    // Fallback to in-memory runtime secret
+  }
   return RUNTIME_SECRET;
 }
 
