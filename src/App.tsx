@@ -79,12 +79,18 @@ export default function App() {
     checked: boolean;
     configured: boolean;
     envManaged: boolean;
+    emailConfigured: boolean;
+    maskedEmail: string;
+    smtpConfigured: boolean;
     storeName: string;
     authenticated: boolean;
   }>({
     checked: false,
     configured: true,
     envManaged: false,
+    emailConfigured: false,
+    maskedEmail: '',
+    smtpConfigured: false,
     storeName: 'CrediCell Celulares',
     authenticated: false,
   });
@@ -145,13 +151,21 @@ export default function App() {
   useEffect(() => {
     async function checkAuth() {
       try {
-        const res = await apiRequest<{ configured: boolean; envManaged: boolean; storeName: string }>(
-          '/api/auth/status',
-        );
+        const res = await apiRequest<{
+          configured: boolean;
+          envManaged: boolean;
+          emailConfigured: boolean;
+          maskedEmail: string;
+          smtpConfigured: boolean;
+          storeName: string;
+        }>('/api/auth/status');
         setAuthStatus({
           checked: true,
           configured: res.configured,
           envManaged: res.envManaged,
+          emailConfigured: Boolean(res.emailConfigured),
+          maskedEmail: res.maskedEmail ?? '',
+          smtpConfigured: Boolean(res.smtpConfigured),
           storeName: res.storeName,
           authenticated: false,
         });
@@ -196,13 +210,20 @@ export default function App() {
     }
   }, [authStatus.authenticated, loadAllData]);
 
-  function handleAuthenticated(token: string, storeName: string) {
+  function handleAuthenticated(
+    token: string,
+    storeName: string,
+    meta?: { emailConfigured?: boolean; maskedEmail?: string; smtpConfigured?: boolean },
+  ) {
     setAuthToken(token);
     setAuthStatus((prev) => ({
       ...prev,
       configured: true,
       authenticated: true,
       storeName,
+      emailConfigured: meta?.emailConfigured ?? prev.emailConfigured,
+      maskedEmail: meta?.maskedEmail ?? prev.maskedEmail,
+      smtpConfigured: meta?.smtpConfigured ?? prev.smtpConfigured,
     }));
     notify(`Sessão administrativa liberada para ${storeName}.`, 'info', {
       title: 'Bem-vindo ao sistema',
@@ -231,6 +252,9 @@ export default function App() {
       <AuthGate
         configured={authStatus.configured}
         envManaged={authStatus.envManaged}
+        emailConfigured={authStatus.emailConfigured}
+        maskedEmail={authStatus.maskedEmail}
+        smtpConfigured={authStatus.smtpConfigured}
         storeName={authStatus.storeName}
         theme={theme}
         onToggleTheme={toggleTheme}
@@ -440,6 +464,15 @@ export default function App() {
                   envManaged={authStatus.envManaged}
                   onStoreNameChanged={(next) =>
                     setAuthStatus((prev) => ({ ...prev, storeName: next }))
+                  }
+                  onAccountUpdated={(meta) =>
+                    setAuthStatus((prev) => ({
+                      ...prev,
+                      storeName: meta.storeName,
+                      emailConfigured: meta.emailConfigured,
+                      maskedEmail: meta.maskedEmail,
+                      smtpConfigured: meta.smtpConfigured,
+                    }))
                   }
                   onNotify={notify}
                 />

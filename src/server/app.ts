@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { buildDailySeries, buildMonthlySeries } from '../shared/chartSeries.js';
+import {
+  buildEventEmailContent,
+  isValidEmail,
+  normalizeEmail,
+  parseEmailPrefs,
+} from '../shared/emailAccount.js';
 import { calculateFinancing, round2 } from '../shared/finance.js';
+import type { EmailRealtimePreferences } from '../shared/types.js';
 import {
   cleanCpf,
   cleanDigits,
@@ -18,12 +25,19 @@ import {
   generateAdminRecoveryKey,
   getAuthStatus,
   hashPassword,
+  requestPasswordResetEmailCode,
   requireAuth,
   resetAdminPassword,
   setupFirstAdminPassword,
   verifyPassword,
 } from './auth.js';
 import { ensureDbInitialized, getDataPaths, getDb, logAudit } from './db.js';
+import {
+  getEffectiveSmtpConfig,
+  listRecentEmailLogs,
+  notifyStoreEventRealtime,
+  sendEmailNow,
+} from './mailer.js';
 import {
   buildReportData,
   buildSelectedClientsReportData,
@@ -32,6 +46,7 @@ import {
   generateReportPdf,
   type ReportType,
 } from './reports.js';
+import { encryptSecret } from './secrets.js';
 
 function isSafeImageSrc(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -64,12 +79,20 @@ export function createApiApp(): express.Express {
 
   app.post('/api/auth/setup', (req, res) => {
     try {
-      const { password, storeName } = req.body as { password?: string; storeName?: string };
+      const { password, storeName, adminEmail } = req.body as {
+        password?: string;
+        storeName?: string;
+        adminEmail?: string;
+      };
+      if (!adminEmail || typeof adminEmail !== 'string' || !isValidEmail(adminEmail)) {
+        res.status(400).json({ error: 'Informe um endereço de e-mail válido para cadastrar a loja.' });
+        return;
+      }
       if (!password || typeof password !== 'string' || password.trim().length < 4) {
         res.status(400).json({ error: 'A senha administrativa deve ter pelo menos 4 caracteres.' });
         return;
       }
-      const token = setupFirstAdminPassword(password.trim(), storeName);
+      const token = setupFirstAdminPassword(password.trim(), storeName, adminEmail);
       res.json({ token, ...getAuthStatus() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -77,14 +100,23 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/auth/login', (req, res) => {
-    const { password } = req.body as { password?: string };
+    const { password, email } = req.body as { password?: string; email?: string };
+    const status = getAuthStatus();
+    if (status.emailConfigured && (!email || typeof email !== 'string' || !email.trim())) {
+      res.status(400).json({ error: 'Informe o e-mail cadastrado da loja.' });
+      return;
+    }
     if (!password || typeof password !== 'string') {
       res.status(400).json({ error: 'Informe a senha de administrador.' });
       return;
     }
-    const token = authenticateAdmin(password.trim());
+    const token = authenticateAdmin(password.trim(), typeof email === 'string' ? email : undefined);
     if (!token) {
-      res.status(401).json({ error: 'Senha incorreta. Tente novamente.' });
+      res.status(401).json({
+        error: status.emailConfigured
+          ? 'E-mail ou senha incorretos. Verifique os dados e tente novamente.'
+          : 'Senha incorreta. Tente novamente.',
+      });
       return;
     }
     res.json({ token, ...getAuthStatus() });
@@ -126,13 +158,35 @@ export function createApiApp(): express.Express {
       new Date().toISOString(),
     );
     logAudit(db, 'ALTERACAO_SENHA', 'seguranca', 1, 'Senha administrativa e/ou nome da loja atualizados.');
+    notifyStoreEventRealtime({
+      eventType: 'security',
+      title: 'Senha Administrativa Alterada',
+      summary: 'A senha administrativa da loja foi atualizada pelo painel de configurações.',
+      rows: [{ label: 'Loja', value: nextStoreName }],
+    });
     res.json({ ok: true, storeName: nextStoreName });
   });
 
+  app.post('/api/auth/request-email-code', async (req, res) => {
+    const { email } = req.body as { email?: string };
+    if (!email || typeof email !== 'string') {
+      res.status(400).json({ error: 'Informe o e-mail cadastrado da loja.' });
+      return;
+    }
+    const result = await requestPasswordResetEmailCode(email);
+    if (result.error !== undefined) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, message: result.message });
+  });
+
   app.post('/api/auth/reset-password', (req, res) => {
-    const { currentPassword, recoveryKey, newPassword } = req.body as {
+    const { currentPassword, recoveryKey, email, emailCode, newPassword } = req.body as {
       currentPassword?: string;
       recoveryKey?: string;
+      email?: string;
+      emailCode?: string;
       newPassword?: string;
     };
 
@@ -144,6 +198,8 @@ export function createApiApp(): express.Express {
     const result = resetAdminPassword({
       currentPassword: typeof currentPassword === 'string' ? currentPassword : undefined,
       recoveryKey: typeof recoveryKey === 'string' ? recoveryKey : undefined,
+      email: typeof email === 'string' ? email : undefined,
+      emailCode: typeof emailCode === 'string' ? emailCode : undefined,
       newPassword,
     });
 
@@ -162,6 +218,227 @@ export function createApiApp(): express.Express {
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
+  });
+
+  app.get('/api/account/email-settings', requireAuth, (_req, res) => {
+    const db = getDb();
+    const status = getAuthStatus();
+    const row = db
+      .prepare(
+        `SELECT store_name, admin_email, email_realtime_enabled, email_prefs_json,
+                smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass_enc, smtp_from
+         FROM admin_config WHERE id = 1`,
+      )
+      .get() as
+      | {
+          store_name: string;
+          admin_email: string | null;
+          email_realtime_enabled: number | null;
+          email_prefs_json: string | null;
+          smtp_host: string | null;
+          smtp_port: number | null;
+          smtp_secure: number | null;
+          smtp_user: string | null;
+          smtp_pass_enc: string | null;
+          smtp_from: string | null;
+        }
+      | undefined;
+
+    const smtp = getEffectiveSmtpConfig();
+    res.json({
+      storeName: row?.store_name ?? status.storeName,
+      adminEmail: row?.admin_email ?? '',
+      envManaged: status.envManaged,
+      hasRecoveryKey: status.hasRecoveryKey,
+      emailRealtimeEnabled: row ? row.email_realtime_enabled !== 0 : true,
+      prefs: parseEmailPrefs(row?.email_prefs_json),
+      smtp: {
+        host: smtp.envManaged ? smtp.host : row?.smtp_host ?? '',
+        port: smtp.envManaged ? smtp.port : Number(row?.smtp_port ?? 465),
+        secure: smtp.envManaged ? smtp.secure : row?.smtp_secure !== 0,
+        user: smtp.envManaged ? smtp.user : row?.smtp_user ?? '',
+        from: smtp.envManaged ? smtp.from : row?.smtp_from ?? '',
+        hasPassword: smtp.envManaged ? true : Boolean(row?.smtp_pass_enc),
+        envManaged: smtp.envManaged,
+        configured: smtp.configured,
+      },
+      recentEmails: listRecentEmailLogs(25),
+    });
+  });
+
+  app.put('/api/account/email-settings', requireAuth, (req, res) => {
+    const db = getDb();
+    const status = getAuthStatus();
+    const existing = db
+      .prepare('SELECT id, store_name, admin_email, smtp_pass_enc FROM admin_config WHERE id = 1')
+      .get() as
+      | { id: number; store_name: string; admin_email: string | null; smtp_pass_enc: string | null }
+      | undefined;
+
+    if (!existing && !status.envManaged) {
+      res.status(400).json({ error: 'Configure o cadastro da loja antes de alterar estas opções.' });
+      return;
+    }
+
+    const {
+      storeName,
+      adminEmail,
+      emailRealtimeEnabled,
+      prefs,
+      smtp,
+    } = req.body as {
+      storeName?: string;
+      adminEmail?: string;
+      emailRealtimeEnabled?: boolean;
+      prefs?: Partial<EmailRealtimePreferences>;
+      smtp?: {
+        host?: string;
+        port?: number;
+        secure?: boolean;
+        user?: string;
+        password?: string;
+        clearPassword?: boolean;
+        from?: string;
+      };
+    };
+
+    const cleanStoreName = storeName?.trim() || existing?.store_name || status.storeName;
+    const cleanEmail = adminEmail ? normalizeEmail(adminEmail) : '';
+    if (!isValidEmail(cleanEmail)) {
+      res.status(400).json({ error: 'Informe um endereço de e-mail válido para a loja.' });
+      return;
+    }
+
+    const normalizedPrefs = parseEmailPrefs(JSON.stringify(prefs ?? {}));
+    const now = new Date().toISOString();
+    const emailChanged = normalizeEmail(existing?.admin_email ?? '') !== cleanEmail;
+
+    const smtpHost = smtp?.host?.trim() || null;
+    const smtpPortRaw = Number(smtp?.port ?? 465);
+    const smtpPort = Number.isInteger(smtpPortRaw) && smtpPortRaw > 0 && smtpPortRaw <= 65535 ? smtpPortRaw : 465;
+    const smtpSecure = smtp?.secure === false ? 0 : 1;
+    const smtpUser = smtp?.user?.trim() || null;
+    const smtpFrom = smtp?.from?.trim() || null;
+
+    let nextPassEnc = existing?.smtp_pass_enc ?? null;
+    if (smtp?.clearPassword) {
+      nextPassEnc = null;
+    } else if (typeof smtp?.password === 'string' && smtp.password.trim().length > 0) {
+      nextPassEnc = encryptSecret(smtp.password.trim());
+    }
+
+    if (existing) {
+      db.prepare(
+        `UPDATE admin_config
+         SET store_name = ?, admin_email = ?, email_realtime_enabled = ?, email_prefs_json = ?,
+             smtp_host = ?, smtp_port = ?, smtp_secure = ?, smtp_user = ?, smtp_pass_enc = ?, smtp_from = ?,
+             updated_at = ?
+         WHERE id = 1`,
+      ).run(
+        cleanStoreName,
+        cleanEmail,
+        emailRealtimeEnabled === false ? 0 : 1,
+        JSON.stringify(normalizedPrefs),
+        smtpHost,
+        smtpPort,
+        smtpSecure,
+        smtpUser,
+        nextPassEnc,
+        smtpFrom,
+        now,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO admin_config (
+          id, password_hash, admin_email, email_realtime_enabled, email_prefs_json,
+          smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass_enc, smtp_from,
+          store_name, updated_at
+        ) VALUES (1, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        cleanEmail,
+        emailRealtimeEnabled === false ? 0 : 1,
+        JSON.stringify(normalizedPrefs),
+        smtpHost,
+        smtpPort,
+        smtpSecure,
+        smtpUser,
+        nextPassEnc,
+        smtpFrom,
+        cleanStoreName,
+        now,
+      );
+    }
+
+    logAudit(
+      db,
+      'ATUALIZACAO_CONTA_EMAIL',
+      'seguranca',
+      1,
+      `Conta da loja e notificações por e-mail atualizadas (${cleanEmail}).`,
+    );
+
+    if (emailChanged) {
+      notifyStoreEventRealtime({
+        eventType: 'security',
+        title: 'E-mail Principal Atualizado',
+        summary: `Este e-mail foi definido como endereço principal da loja ${cleanStoreName} para login e notificações em tempo real.`,
+        rows: [
+          { label: 'Loja', value: cleanStoreName },
+          { label: 'Novo E-mail', value: cleanEmail },
+        ],
+      });
+    }
+
+    const updatedSmtp = getEffectiveSmtpConfig();
+    res.json({
+      ok: true,
+      storeName: cleanStoreName,
+      adminEmail: cleanEmail,
+      emailConfigured: !status.envManaged && isValidEmail(cleanEmail),
+      smtpConfigured: updatedSmtp.configured,
+    });
+  });
+
+  app.post('/api/account/test-email', requireAuth, async (_req, res) => {
+    const db = getDb();
+    const row = db
+      .prepare('SELECT store_name, admin_email FROM admin_config WHERE id = 1')
+      .get() as { store_name: string; admin_email: string | null } | undefined;
+
+    if (!row?.admin_email || !isValidEmail(row.admin_email)) {
+      res.status(400).json({ error: 'Cadastre um e-mail válido na conta da loja antes de testar o envio.' });
+      return;
+    }
+
+    const content = buildEventEmailContent({
+      storeName: row.store_name,
+      eventType: 'test',
+      title: 'Teste de Envio em Tempo Real',
+      summary: 'Confirmação de que o painel único da loja está conectado ao sistema de notificações por e-mail.',
+      rows: [
+        { label: 'Loja', value: row.store_name },
+        { label: 'Destinatário', value: row.admin_email },
+        { label: 'Horário', value: new Date().toLocaleString('pt-BR') },
+      ],
+    });
+
+    const log = await sendEmailNow({
+      to: row.admin_email,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+      eventType: 'test',
+    });
+
+    logAudit(
+      db,
+      'TESTE_EMAIL',
+      'seguranca',
+      1,
+      `Teste de envio em tempo real para ${row.admin_email} (${log.status}).`,
+    );
+
+    res.json({ ok: log.status === 'enviado', log });
   });
 
   // ---------------- DASHBOARD ROUTE ----------------
@@ -376,6 +653,18 @@ export function createApiApp(): express.Express {
       .run(cleanName, cleanBrand, cleanStorage, cleanColor, round2(price), finalCost, qty, safePhoto, now, now);
 
     logAudit(db, 'CADASTRO_APARELHO', 'aparelho', info.lastInsertRowid as number, `${cleanBrand} ${cleanName} (${cleanStorage}) cadastrado.`);
+    if (qty <= 1) {
+      notifyStoreEventRealtime({
+        eventType: 'stock_alert',
+        title: qty === 0 ? 'Aparelho Sem Estoque' : 'Aparelho com Estoque Baixo',
+        summary: `${cleanBrand} ${cleanName} (${cleanStorage}) foi cadastrado com apenas ${qty} unidade(s).`,
+        rows: [
+          { label: 'Aparelho', value: `${cleanBrand} ${cleanName} (${cleanStorage})` },
+          { label: 'Preço à Vista', value: `R$ ${round2(price).toFixed(2)}` },
+          { label: 'Estoque Atual', value: `${qty} un.` },
+        ],
+      });
+    }
     const created = db.prepare('SELECT * FROM devices WHERE id = ?').get(info.lastInsertRowid);
     res.status(201).json(created);
   });
@@ -436,6 +725,17 @@ export function createApiApp(): express.Express {
     ).run(cleanName, cleanBrand, cleanStorage, cleanColor, round2(price), finalCost, qty, safePhoto, now, id);
 
     logAudit(db, 'EDICAO_APARELHO', 'aparelho', id, `${cleanBrand} ${cleanName} atualizado (Estoque: ${qty}).`);
+    if (qty <= 1) {
+      notifyStoreEventRealtime({
+        eventType: 'stock_alert',
+        title: qty === 0 ? 'Aparelho Esgotado no Estoque' : 'Alerta de Estoque de Aparelho',
+        summary: `${cleanBrand} ${cleanName} (${cleanStorage}) está com ${qty} unidade(s) em estoque.`,
+        rows: [
+          { label: 'Aparelho', value: `${cleanBrand} ${cleanName} (${cleanStorage})` },
+          { label: 'Estoque Atual', value: `${qty} un.` },
+        ],
+      });
+    }
     res.json(db.prepare('SELECT * FROM devices WHERE id = ?').get(id));
   });
 
@@ -592,6 +892,18 @@ export function createApiApp(): express.Express {
       info.lastInsertRowid as number,
       `${cleanBrand} ${cleanName} (${cleanCategory}) cadastrado com ${qty} un.`,
     );
+    if (qty <= parsedMinStock) {
+      notifyStoreEventRealtime({
+        eventType: 'stock_alert',
+        title: qty === 0 ? 'Produto Cadastrado Sem Estoque' : 'Produto Abaixo do Estoque Mínimo',
+        summary: `${cleanBrand} ${cleanName} (${cleanCategory}) foi registrado com ${qty} un. (mínimo: ${parsedMinStock} un.).`,
+        rows: [
+          { label: 'Produto', value: `${cleanBrand} ${cleanName}` },
+          { label: 'Categoria', value: cleanCategory },
+          { label: 'Estoque Atual', value: `${qty} un.` },
+        ],
+      });
+    }
     res.status(201).json(db.prepare('SELECT * FROM products WHERE id = ?').get(info.lastInsertRowid));
   });
 
@@ -685,6 +997,17 @@ export function createApiApp(): express.Express {
     );
 
     logAudit(db, 'EDICAO_PRODUTO', 'produto', id, `${cleanBrand} ${cleanName} atualizado (Estoque: ${qty}).`);
+    if (qty <= parsedMinStock) {
+      notifyStoreEventRealtime({
+        eventType: 'stock_alert',
+        title: qty === 0 ? 'Produto Esgotado' : 'Produto com Estoque Baixo',
+        summary: `${cleanBrand} ${cleanName} (${cleanCategory}) atingiu ${qty} un. (mínimo: ${parsedMinStock} un.).`,
+        rows: [
+          { label: 'Produto', value: `${cleanBrand} ${cleanName}` },
+          { label: 'Estoque Atual', value: `${qty} un.` },
+        ],
+      });
+    }
     res.json(db.prepare('SELECT * FROM products WHERE id = ?').get(id));
   });
 
@@ -726,7 +1049,24 @@ export function createApiApp(): express.Express {
       id,
       `Estoque de ${existing.brand} ${existing.name} alterado de ${existing.stock_qty} para ${nextQty} un.`,
     );
-    res.json(db.prepare('SELECT * FROM products WHERE id = ?').get(id));
+    const updatedProduct = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as {
+      brand: string;
+      name: string;
+      stock_qty: number;
+      min_stock: number;
+    };
+    if (updatedProduct.stock_qty <= updatedProduct.min_stock) {
+      notifyStoreEventRealtime({
+        eventType: 'stock_alert',
+        title: updatedProduct.stock_qty === 0 ? 'Produto Esgotado após Ajuste' : 'Alerta de Reposição de Produto',
+        summary: `${updatedProduct.brand} ${updatedProduct.name} passou para ${updatedProduct.stock_qty} un. (mínimo: ${updatedProduct.min_stock} un.).`,
+        rows: [
+          { label: 'Produto', value: `${updatedProduct.brand} ${updatedProduct.name}` },
+          { label: 'Estoque Atual', value: `${updatedProduct.stock_qty} un.` },
+        ],
+      });
+    }
+    res.json(updatedProduct);
   });
 
   app.delete('/api/products/:id', requireAuth, (req, res) => {
@@ -962,6 +1302,17 @@ export function createApiApp(): express.Express {
       );
 
     logAudit(db, 'CADASTRO_CLIENTE', 'cliente', info.lastInsertRowid as number, `${cleanName} (${formatCpf(digitsCpf)}) cadastrado.`);
+    notifyStoreEventRealtime({
+      eventType: 'client',
+      title: 'Novo Cliente Cadastrado',
+      summary: `${cleanName} foi cadastrado(a) no sistema de crediário da loja.`,
+      rows: [
+        { label: 'Cliente', value: cleanName },
+        { label: 'CPF', value: formatCpf(digitsCpf) },
+        { label: 'Telefone', value: formattedPhone },
+        { label: 'E-mail do Cliente', value: String(email ?? '').trim() || 'Não informado' },
+      ],
+    });
     res.status(201).json(db.prepare('SELECT * FROM clients WHERE id = ?').get(info.lastInsertRowid));
   });
 
@@ -1017,6 +1368,15 @@ export function createApiApp(): express.Express {
     );
 
     logAudit(db, 'EDICAO_CLIENTE', 'cliente', id, `Cadastro de ${cleanName} atualizado.`);
+    notifyStoreEventRealtime({
+      eventType: 'client',
+      title: 'Cadastro de Cliente Atualizado',
+      summary: `Os dados de ${cleanName} (${formatCpf(digitsCpf)}) foram atualizados.`,
+      rows: [
+        { label: 'Cliente', value: cleanName },
+        { label: 'Telefone', value: formattedPhone },
+      ],
+    });
     res.json(db.prepare('SELECT * FROM clients WHERE id = ?').get(id));
   });
 
@@ -1197,6 +1557,27 @@ export function createApiApp(): express.Express {
       );
 
       db.exec('COMMIT');
+
+      const clientEmailRow = db
+        .prepare('SELECT email FROM clients WHERE id = ?')
+        .get(Number(client_id)) as { email: string | null } | undefined;
+
+      notifyStoreEventRealtime({
+        eventType: 'sale',
+        title: `Nova Venda · ${contractCode}`,
+        summary: `Venda realizada para ${client.full_name} (${snapshotName}).`,
+        rows: [
+          { label: 'Contrato', value: contractCode },
+          { label: 'Cliente', value: client.full_name },
+          { label: 'Aparelho', value: snapshotName },
+          { label: 'Entrada', value: `R$ ${calc.downPayment.toFixed(2)}` },
+          { label: 'Parcelamento', value: `${calc.installmentsCount}x de R$ ${calc.installmentValue.toFixed(2)}` },
+          { label: 'Total do Contrato', value: `R$ ${calc.totalClientPays.toFixed(2)}` },
+        ],
+        clientEmail: clientEmailRow?.email ?? null,
+        clientTitle: `Resumo da Compra · ${contractCode}`,
+        clientSummary: `Olá, ${client.full_name}! Seu contrato ${contractCode} referente a ${snapshotName} foi registrado.`,
+      });
 
       const createdContract = db.prepare('SELECT * FROM contracts WHERE id = ?').get(contractId);
       res.status(201).json(createdContract);
@@ -1385,6 +1766,33 @@ export function createApiApp(): express.Express {
       );
 
       db.exec('COMMIT');
+
+      const clientEmailRow = db
+        .prepare(
+          `SELECT c.email
+           FROM contracts ct
+           JOIN clients c ON c.id = ct.client_id
+           WHERE ct.id = ?`,
+        )
+        .get(inst.contract_id) as { email: string | null } | undefined;
+
+      notifyStoreEventRealtime({
+        eventType: 'payment',
+        title: `Recebimento · ${receiptCode}`,
+        summary: `Pagamento registrado na parcela #${inst.installment_number} do contrato ${inst.contract_code} (${inst.client_name}).`,
+        rows: [
+          { label: 'Recibo', value: receiptCode },
+          { label: 'Contrato', value: inst.contract_code },
+          { label: 'Cliente', value: inst.client_name },
+          { label: 'Parcela', value: `#${inst.installment_number} (${nextStatus === 'paga' ? 'Quitada' : 'Parcial'})` },
+          { label: 'Valor Recebido', value: `R$ ${payValue.toFixed(2)}` },
+          { label: 'Forma de Pagamento', value: cleanMethod },
+        ],
+        clientEmail: clientEmailRow?.email ?? null,
+        clientTitle: `Comprovante de Pagamento · ${receiptCode}`,
+        clientSummary: `Olá, ${inst.client_name}! Confirmamos o pagamento de R$ ${payValue.toFixed(2)} referente à parcela #${inst.installment_number}.`,
+      });
+
       res.json({
         ok: true,
         receipt_code: receiptCode,
@@ -1507,6 +1915,12 @@ export function createApiApp(): express.Express {
     db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     fs.copyFileSync(DB_PATH, targetPath);
     logAudit(db, 'BACKUP_BANCO', 'sistema', filename, `Cópia de segurança gerada: ${filename}.`);
+    notifyStoreEventRealtime({
+      eventType: 'backup',
+      title: 'Backup SQLite Gerado',
+      summary: `Uma cópia de segurança do banco da loja foi criada (${filename}).`,
+      rows: [{ label: 'Arquivo', value: filename }],
+    });
     res.status(201).json({ filename, created_at: new Date().toISOString() });
   });
 

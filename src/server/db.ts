@@ -178,8 +178,31 @@ function initializeSchema(db: DbLike): void {
       id INTEGER PRIMARY KEY CHECK (id = 1),
       password_hash TEXT NOT NULL,
       recovery_hash TEXT,
+      admin_email TEXT,
+      email_reset_hash TEXT,
+      email_reset_expires_at TEXT,
+      email_reset_attempts INTEGER NOT NULL DEFAULT 0,
+      email_realtime_enabled INTEGER NOT NULL DEFAULT 1,
+      email_prefs_json TEXT,
+      smtp_host TEXT,
+      smtp_port INTEGER NOT NULL DEFAULT 465,
+      smtp_secure INTEGER NOT NULL DEFAULT 1,
+      smtp_user TEXT,
+      smtp_pass_enc TEXT,
+      smtp_from TEXT,
       store_name TEXT NOT NULL DEFAULT 'CrediCell Celulares',
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS email_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recipient TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      status TEXT NOT NULL,
+      preview_text TEXT NOT NULL,
+      error_message TEXT,
+      created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS system_meta (
@@ -290,8 +313,26 @@ function initializeSchema(db: DbLike): void {
   `);
 
   const adminCols = db.prepare('PRAGMA table_info(admin_config)').all() as Array<{ name: string }>;
-  if (!adminCols.some((c) => c.name === 'recovery_hash')) {
-    db.exec('ALTER TABLE admin_config ADD COLUMN recovery_hash TEXT;');
+  const existingAdminCols = new Set(adminCols.map((c) => c.name));
+  const missingAdminCols: Array<[string, string]> = [
+    ['recovery_hash', 'TEXT'],
+    ['admin_email', 'TEXT'],
+    ['email_reset_hash', 'TEXT'],
+    ['email_reset_expires_at', 'TEXT'],
+    ['email_reset_attempts', 'INTEGER NOT NULL DEFAULT 0'],
+    ['email_realtime_enabled', 'INTEGER NOT NULL DEFAULT 1'],
+    ['email_prefs_json', 'TEXT'],
+    ['smtp_host', 'TEXT'],
+    ['smtp_port', 'INTEGER NOT NULL DEFAULT 465'],
+    ['smtp_secure', 'INTEGER NOT NULL DEFAULT 1'],
+    ['smtp_user', 'TEXT'],
+    ['smtp_pass_enc', 'TEXT'],
+    ['smtp_from', 'TEXT'],
+  ];
+  for (const [colName, colDef] of missingAdminCols) {
+    if (!existingAdminCols.has(colName)) {
+      db.exec(`ALTER TABLE admin_config ADD COLUMN ${colName} ${colDef};`);
+    }
   }
 
   seedDatabaseIfEmpty(db);

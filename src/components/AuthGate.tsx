@@ -6,29 +6,50 @@ import {
   FileSpreadsheet,
   KeyRound,
   Lock,
+  Mail,
   RotateCcw,
+  Send,
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type { ThemeMode } from '../hooks/useTheme';
+import { isValidEmail } from '../shared/emailAccount';
 import { ThemeToggle } from './ThemeToggle';
 
 interface AuthGateProps {
   configured: boolean;
   envManaged: boolean;
+  emailConfigured: boolean;
+  maskedEmail: string;
+  smtpConfigured: boolean;
   storeName: string;
   theme: ThemeMode;
   onToggleTheme: () => void;
-  onAuthenticated: (token: string, storeName: string) => void;
+  onAuthenticated: (
+    token: string,
+    storeName: string,
+    meta?: { emailConfigured?: boolean; maskedEmail?: string; smtpConfigured?: boolean },
+  ) => void;
 }
 
 type AuthScreenMode = 'auth' | 'reset';
-type ResetMethod = 'current' | 'recovery';
+type ResetMethod = 'current' | 'email' | 'recovery';
+
+interface AuthResponsePayload {
+  token: string;
+  storeName: string;
+  emailConfigured?: boolean;
+  maskedEmail?: string;
+  smtpConfigured?: boolean;
+}
 
 export function AuthGate({
   configured,
   envManaged,
+  emailConfigured,
+  maskedEmail,
+  smtpConfigured,
   storeName,
   theme,
   onToggleTheme,
@@ -37,12 +58,17 @@ export function AuthGate({
   const [mode, setMode] = useState<AuthScreenMode>('auth');
   const [resetMethod, setResetMethod] = useState<ResetMethod>('current');
 
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [customStoreName, setCustomStoreName] = useState(storeName || 'CrediCell Celulares');
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [recoveryKey, setRecoveryKey] = useState('');
+  const [resetEmail, setResetEmail] = useState('');
+  const [emailCode, setEmailCode] = useState('');
+  const [sendingCode, setSendingCode] = useState(false);
+  const [codeMessage, setCodeMessage] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
 
@@ -51,9 +77,12 @@ export function AuthGate({
 
   function enterResetMode() {
     setMode('reset');
-    setResetMethod('current');
+    setResetMethod(smtpConfigured && emailConfigured ? 'email' : 'current');
     setCurrentPassword('');
     setRecoveryKey('');
+    setResetEmail(email);
+    setEmailCode('');
+    setCodeMessage('');
     setNewPassword('');
     setConfirmNewPassword('');
     setError('');
@@ -62,10 +91,34 @@ export function AuthGate({
   function backToLogin() {
     setMode('auth');
     setError('');
+    setCodeMessage('');
     setCurrentPassword('');
     setRecoveryKey('');
+    setEmailCode('');
     setNewPassword('');
     setConfirmNewPassword('');
+  }
+
+  async function handleRequestEmailCode() {
+    setError('');
+    setCodeMessage('');
+    if (!isValidEmail(resetEmail)) {
+      setError('Informe o e-mail cadastrado da loja para receber o código.');
+      return;
+    }
+
+    setSendingCode(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/auth/request-email-code', {
+        method: 'POST',
+        body: JSON.stringify({ email: resetEmail.trim() }),
+      });
+      setCodeMessage(res.message);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSendingCode(false);
+    }
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -76,6 +129,16 @@ export function AuthGate({
       if (resetMethod === 'current' && !currentPassword.trim()) {
         setError('Informe a senha atual para validar a redefinição.');
         return;
+      }
+      if (resetMethod === 'email') {
+        if (!isValidEmail(resetEmail)) {
+          setError('Informe o e-mail cadastrado da loja.');
+          return;
+        }
+        if (!emailCode.trim()) {
+          setError('Informe o código de 6 dígitos enviado para o e-mail.');
+          return;
+        }
       }
       if (resetMethod === 'recovery' && !recoveryKey.trim()) {
         setError('Informe a chave de recuperação.');
@@ -92,21 +155,34 @@ export function AuthGate({
 
       setLoading(true);
       try {
-        const res = await apiRequest<{ token: string; storeName: string }>('/api/auth/reset-password', {
+        const res = await apiRequest<AuthResponsePayload>('/api/auth/reset-password', {
           method: 'POST',
           body: JSON.stringify({
             currentPassword: resetMethod === 'current' ? currentPassword.trim() : undefined,
             recoveryKey: resetMethod === 'recovery' ? recoveryKey.trim() : undefined,
+            email: resetMethod === 'email' ? resetEmail.trim() : undefined,
+            emailCode: resetMethod === 'email' ? emailCode.trim() : undefined,
             newPassword: newPassword.trim(),
           }),
         });
-        onAuthenticated(res.token, res.storeName);
+        onAuthenticated(res.token, res.storeName, {
+          emailConfigured: res.emailConfigured,
+          maskedEmail: res.maskedEmail,
+          smtpConfigured: res.smtpConfigured,
+        });
       } catch (err) {
         setError((err as Error).message);
       } finally {
         setLoading(false);
       }
       return;
+    }
+
+    if (!configured || emailConfigured) {
+      if (!isValidEmail(email)) {
+        setError('Informe um endereço de e-mail válido da loja.');
+        return;
+      }
     }
 
     if (!password.trim()) {
@@ -129,14 +205,25 @@ export function AuthGate({
     try {
       const endpoint = configured ? '/api/auth/login' : '/api/auth/setup';
       const payload = configured
-        ? { password: password.trim() }
-        : { password: password.trim(), storeName: customStoreName.trim() || 'CrediCell Celulares' };
+        ? {
+            email: emailConfigured ? email.trim() : undefined,
+            password: password.trim(),
+          }
+        : {
+            storeName: customStoreName.trim() || 'CrediCell Celulares',
+            adminEmail: email.trim(),
+            password: password.trim(),
+          };
 
-      const res = await apiRequest<{ token: string; storeName: string }>(endpoint, {
+      const res = await apiRequest<AuthResponsePayload>(endpoint, {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      onAuthenticated(res.token, res.storeName);
+      onAuthenticated(res.token, res.storeName, {
+        emailConfigured: res.emailConfigured,
+        maskedEmail: res.maskedEmail,
+        smtpConfigured: res.smtpConfigured,
+      });
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -173,10 +260,19 @@ export function AuthGate({
               Gestão de crediário com clareza e controle total
             </h1>
             <p className="mt-3 text-sm font-normal leading-relaxed text-slate-300">
-              Administre aparelhos em estoque, simule parcelamentos com precisão, acompanhe fichas de clientes e gere recibos e relatórios profissionais.
+              Conta única da loja com alertas e comprovantes enviados em tempo real por e-mail, controle de estoque e crediário completo.
             </p>
 
             <div className="mt-8 space-y-4 border-t border-white/10 pt-6">
+              <div className="flex items-start gap-3">
+                <Mail className="mt-0.5 h-4 w-4 shrink-0 text-teal-400" />
+                <div>
+                  <p className="text-sm font-semibold text-white">Notificações por e-mail em tempo real</p>
+                  <p className="text-xs leading-relaxed text-slate-400">
+                    Vendas, baixas de parcelas, novos clientes e alertas de estoque enviados no instante em que acontecem.
+                  </p>
+                </div>
+              </div>
               <div className="flex items-start gap-3">
                 <Calculator className="mt-0.5 h-4 w-4 shrink-0 text-teal-400" />
                 <div>
@@ -198,13 +294,13 @@ export function AuthGate({
             </div>
           </div>
 
-          <div className="mt-10 border-t border-white/10 pt-5">
+          <div className="mt-8 border-t border-white/10 pt-5">
             <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
               <ShieldCheck className="h-4 w-4 text-teal-400" />
-              <span>Banco SQLite local permanente</span>
+              <span>Cadastro único e protegido para a loja</span>
             </div>
             <p className="mt-1 text-xs text-slate-400">
-              Operação offline com registro automático de alterações e backups locais.
+              Altere e-mail, senha e preferências de envio a qualquer momento.
             </p>
           </div>
         </div>
@@ -218,8 +314,8 @@ export function AuthGate({
                 {isResetView
                   ? 'Redefinição de Acesso'
                   : configured
-                    ? 'Acesso Administrativo'
-                    : 'Configuração Inicial do Sistema'}
+                    ? 'Acesso Único da Loja'
+                    : 'Cadastro Único da Loja'}
               </span>
             </div>
 
@@ -228,52 +324,71 @@ export function AuthGate({
                 ? 'Refazer senha administrativa'
                 : configured
                   ? 'Entrar no painel da loja'
-                  : 'Defina a senha de administrador'}
+                  : 'Cadastre o e-mail e a senha da loja'}
             </h2>
             <p className="mt-2 text-sm font-normal leading-relaxed text-slate-600 dark:text-slate-400">
               {isResetView
-                ? 'Valide com sua senha atual ou chave de recuperação para cadastrar uma nova senha e acessar o painel.'
+                ? 'Escolha uma das formas abaixo para validar sua identidade e definir uma nova senha.'
                 : configured
                   ? envManaged
                     ? 'Digite a senha configurada no ambiente para acessar o sistema.'
-                    : 'Digite sua senha administrativa para liberar vendas, cadastros e cobranças.'
-                  : 'No primeiro acesso, crie a senha que protegerá os cadastros, baixas de parcelas e backups da loja.'}
+                    : emailConfigured
+                      ? 'Entre com o e-mail e a senha da loja para acessar vendas, estoque e notificações.'
+                      : 'Digite sua senha administrativa para liberar vendas, cadastros e cobranças.'
+                  : 'Sistema único para a sua loja: informe o e-mail que receberá todos os avisos em tempo real e crie sua senha.'}
             </p>
 
             {isResetView ? (
               <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-                <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-[#141D30]">
+                <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-[#141D30]">
                   <button
                     type="button"
                     onClick={() => {
                       setResetMethod('current');
                       setError('');
+                      setCodeMessage('');
                     }}
-                    className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${
+                    className={`rounded-lg px-2 py-2 text-xs font-semibold transition-colors ${
                       resetMethod === 'current'
                         ? 'bg-white text-slate-900 shadow-sm dark:bg-[#090D16] dark:text-white'
                         : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                   >
-                    Usar senha atual
+                    Senha atual
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetMethod('email');
+                      setError('');
+                      setCodeMessage('');
+                    }}
+                    className={`rounded-lg px-2 py-2 text-xs font-semibold transition-colors ${
+                      resetMethod === 'email'
+                        ? 'bg-white text-slate-900 shadow-sm dark:bg-[#090D16] dark:text-white'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Por e-mail
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       setResetMethod('recovery');
                       setError('');
+                      setCodeMessage('');
                     }}
-                    className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${
+                    className={`rounded-lg px-2 py-2 text-xs font-semibold transition-colors ${
                       resetMethod === 'recovery'
                         ? 'bg-white text-slate-900 shadow-sm dark:bg-[#090D16] dark:text-white'
                         : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                   >
-                    Chave de recuperação
+                    Chave
                   </button>
                 </div>
 
-                {resetMethod === 'current' ? (
+                {resetMethod === 'current' && (
                   <div>
                     <label
                       htmlFor="reset-current-password"
@@ -292,7 +407,74 @@ export function AuthGate({
                       required
                     />
                   </div>
-                ) : (
+                )}
+
+                {resetMethod === 'email' && (
+                  <div className="space-y-3">
+                    <div>
+                      <label
+                        htmlFor="reset-email"
+                        className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        E-mail Cadastrado
+                      </label>
+                      <div className="mt-1.5 flex gap-2">
+                        <input
+                          id="reset-email"
+                          type="email"
+                          value={resetEmail}
+                          onChange={(e) => setResetEmail(e.target.value)}
+                          className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+                          placeholder={maskedEmail || 'loja@email.com'}
+                          autoFocus
+                          required
+                        />
+                        <button
+                          type="button"
+                          disabled={sendingCode}
+                          onClick={() => void handleRequestEmailCode()}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-teal-600/30 bg-teal-50 px-3.5 py-2.5 text-xs font-semibold text-teal-800 transition-colors hover:bg-teal-100 disabled:opacity-60 dark:border-teal-500/30 dark:bg-teal-950/50 dark:text-teal-300 dark:hover:bg-teal-950"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          <span>{sendingCode ? 'Enviando...' : 'Enviar código'}</span>
+                        </button>
+                      </div>
+                      {maskedEmail && (
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                          E-mail vinculado: {maskedEmail}
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="reset-email-code"
+                        className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        Código Recebido por E-mail
+                      </label>
+                      <input
+                        id="reset-email-code"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={emailCode}
+                        onChange={(e) => setEmailCode(e.target.value)}
+                        className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 font-mono text-sm tracking-widest text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+                        placeholder="000000"
+                        required
+                      />
+                    </div>
+
+                    {codeMessage && (
+                      <div className="rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2.5 text-xs font-medium text-teal-800 dark:border-teal-800/60 dark:bg-teal-950/40 dark:text-teal-300">
+                        {codeMessage}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {resetMethod === 'recovery' && (
                   <div>
                     <label
                       htmlFor="reset-recovery-key"
@@ -381,7 +563,7 @@ export function AuthGate({
                 </div>
               </form>
             ) : (
-              <form onSubmit={handleSubmit} className="mt-7 space-y-5">
+              <form onSubmit={handleSubmit} className="mt-6 space-y-4">
                 {!configured && (
                   <div>
                     <label htmlFor="auth-store-name" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -392,8 +574,33 @@ export function AuthGate({
                       type="text"
                       value={customStoreName}
                       onChange={(e) => setCustomStoreName(e.target.value)}
-                      className="mt-2 w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+                      className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
                       placeholder="Ex.: CrediCell Celulares"
+                      required
+                    />
+                  </div>
+                )}
+
+                {(!configured || emailConfigured) && (
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="auth-email" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                        E-mail da Loja
+                      </label>
+                      {configured && maskedEmail && (
+                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                          {maskedEmail}
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      id="auth-email"
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100 dark:placeholder:text-slate-500"
+                      placeholder="contato@sualoja.com"
+                      autoFocus={!configured || emailConfigured}
                       required
                     />
                   </div>
@@ -420,9 +627,9 @@ export function AuthGate({
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className="mt-2 w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100 dark:placeholder:text-slate-500"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100 dark:placeholder:text-slate-500"
                     placeholder="Mínimo de 4 caracteres"
-                    autoFocus
+                    autoFocus={configured && !emailConfigured}
                     required
                   />
                 </div>
@@ -437,7 +644,7 @@ export function AuthGate({
                       type="password"
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
-                      className="mt-2 w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100 dark:placeholder:text-slate-500"
+                      className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100 dark:placeholder:text-slate-500"
                       placeholder="Repita a senha"
                       required
                     />
@@ -460,7 +667,7 @@ export function AuthGate({
                       ? 'Validando...'
                       : configured
                         ? 'Acessar Sistema'
-                        : 'Salvar Senha e Iniciar'}
+                        : 'Cadastrar Loja e Iniciar'}
                   </span>
                   {!loading && <ArrowRight className="h-4 w-4" />}
                 </button>

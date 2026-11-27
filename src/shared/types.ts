@@ -204,3 +204,53 @@ export interface DashboardData {
   upcoming_overdue: Installment[];
   recent_contracts: Contract[];
 }
+
+export type EmailEventType =
+  | 'sale'
+  | 'payment'
+  | 'client'
+  | 'stock_alert'
+  | 'security'
+  | 'backup'
+  | 'test'
+  | 'password_reset';
+
+export interface EmailRealtimePreferences {
+  sales: boolean;
+  payments: boolean;
+  clients: boolean;
+  stockAlerts: boolean;
+  securityAndBackups: boolean;
+  clientReceipts: boolean;
+}
+
+export interface EmailLogItem {
+  id: number;
+  recipient: string;
+  subject: string;
+  event_type: EmailEventType | string;
+  status: 'enviado' | 'pendente_smtp' | 'erro' | string;
+  preview_text: string;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface EmailAccountSettingsResponse {
+  storeName: string;
+  adminEmail: string;
+  envManaged: boolean;
+  hasRecoveryKey: boolean;
+  emailRealtimeEnabled: boolean;
+  prefs: EmailRealtimePreferences;
+  smtp: {
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    from: string;
+    hasPassword: boolean;
+    envManaged: boolean;
+    configured: boolean;
+  };
+  recentEmails: EmailLogItem[];
+}
