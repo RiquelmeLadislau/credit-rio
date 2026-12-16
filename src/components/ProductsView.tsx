@@ -13,7 +13,13 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { apiRequest } from '../api/client';
+import {
+  adjustProductStockInStore,
+  deleteProductInStore,
+  saveProductInStore,
+  type SmtpConfigDoc,
+  type StoreConfigDoc,
+} from '../services/firestoreStore';
 import {
   calculateProductMargin,
   filterProducts,
@@ -22,15 +28,26 @@ import {
 } from '../shared/productCatalog';
 import { PRODUCT_CATEGORIES, type Product, type ProductStockStatus } from '../shared/types';
 import { formatBRL } from '../shared/validators';
+import { compressImageFileToDataUrl } from '../utils/imageUpload';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface ProductsViewProps {
+  uid: string;
+  storeConfig: StoreConfigDoc;
+  smtpConfig: SmtpConfigDoc;
   products: Product[];
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
 
-export function ProductsView({ products, onRefresh, onNotify }: ProductsViewProps) {
+export function ProductsView({
+  uid,
+  storeConfig,
+  smtpConfig,
+  products,
+  onRefresh,
+  onNotify,
+}: ProductsViewProps) {
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('todas');
   const [stockFilter, setStockFilter] = useState<'todos' | 'disponivel' | ProductStockStatus>('todos');
@@ -105,21 +122,16 @@ export function ProductsView({ products, onRefresh, onNotify }: ProductsViewProp
     setModalOpen(true);
   }
 
-  function handleFileUpload(e: ChangeEvent<HTMLInputElement>) {
+  async function handleFileUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 1_800_000) {
-      setFormError('A foto deve ter no máximo 1,8 MB.');
-      return;
+    try {
+      const compressed = await compressImageFileToDataUrl(file);
+      setPhotoUrl(compressed);
+      setFormError('');
+    } catch (err) {
+      setFormError((err as Error).message);
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPhotoUrl(reader.result);
-        setFormError('');
-      }
-    };
-    reader.readAsDataURL(file);
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -141,19 +153,20 @@ export function ProductsView({ products, onRefresh, onNotify }: ProductsViewProp
         photo_url: photoUrl || null,
       };
 
-      if (editing) {
-        await apiRequest(`/api/products/${editing.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        });
-        onNotify(`Produto "${payload.name}" atualizado com sucesso.`);
-      } else {
-        await apiRequest('/api/products', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-        onNotify(`Produto "${payload.name}" cadastrado na loja.`);
-      }
+      await saveProductInStore({
+        uid,
+        storeConfig,
+        smtpConfig,
+        existingProducts: products,
+        editingProduct: editing,
+        input: payload,
+      });
+
+      onNotify(
+        editing
+          ? `Produto "${payload.name}" atualizado com sucesso.`
+          : `Produto "${payload.name}" cadastrado na loja.`,
+      );
 
       setModalOpen(false);
       await onRefresh();
@@ -168,9 +181,12 @@ export function ProductsView({ products, onRefresh, onNotify }: ProductsViewProp
     if (product.stock_qty + delta < 0) return;
     setAdjustingId(product.id);
     try {
-      const updated = await apiRequest<Product>(`/api/products/${product.id}/stock`, {
-        method: 'PATCH',
-        body: JSON.stringify({ delta }),
+      const updated = await adjustProductStockInStore({
+        uid,
+        storeConfig,
+        smtpConfig,
+        product,
+        delta,
       });
       onNotify(`Estoque de "${updated.name}" ajustado para ${updated.stock_qty} un.`);
       await onRefresh();
@@ -185,7 +201,7 @@ export function ProductsView({ products, onRefresh, onNotify }: ProductsViewProp
     if (!deleteTarget) return;
     setSaving(true);
     try {
-      await apiRequest(`/api/products/${deleteTarget.id}`, { method: 'DELETE' });
+      await deleteProductInStore({ uid, product: deleteTarget });
       onNotify(`Produto "${deleteTarget.name}" excluído.`);
       setDeleteTarget(null);
       await onRefresh();

@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { CheckCircle2, Smartphone, UserPlus, X } from 'lucide-react';
-import { apiRequest } from '../api/client';
+import {
+  createContractSaleInStore,
+  saveClientInStore,
+  type SmtpConfigDoc,
+  type StoreConfigDoc,
+} from '../services/firestoreStore';
 import { calculateFinancing } from '../shared/finance';
 import {
   PAYMENT_METHODS,
@@ -12,6 +17,10 @@ import {
 import { formatBRL, formatCpf, formatDateBR, formatPhone, getTodayIsoDate, isValidCpf } from '../shared/validators';
 
 interface SimulatorViewProps {
+  uid: string;
+  storeConfig: StoreConfigDoc;
+  smtpConfig: SmtpConfigDoc;
+  contractsCount: number;
   devices: Device[];
   clients: ClientSummaryRow[];
   selectedDeviceId: number | null;
@@ -29,6 +38,10 @@ function defaultFirstDueDate(): string {
 }
 
 export function SimulatorView({
+  uid,
+  storeConfig,
+  smtpConfig,
+  contractsCount,
   devices,
   clients,
   selectedDeviceId,
@@ -95,13 +108,16 @@ export function SimulatorView({
     }
     setQcSaving(true);
     try {
-      const created = await apiRequest<{ id: number; full_name: string }>('/api/clients', {
-        method: 'POST',
-        body: JSON.stringify({
+      const created = await saveClientInStore({
+        uid,
+        storeConfig,
+        smtpConfig,
+        existingClients: clients,
+        input: {
           full_name: qcName.trim(),
           cpf: qcCpf,
           phone: qcPhone,
-        }),
+        },
       });
       await onRefreshData();
       setClientId(String(created.id));
@@ -128,7 +144,8 @@ export function SimulatorView({
       setError('O aparelho selecionado está sem estoque.');
       return;
     }
-    if (!clientId) {
+    const selectedClient = clients.find((c) => c.id === Number(clientId));
+    if (!selectedClient) {
       setError('Selecione ou cadastre o cliente comprador.');
       return;
     }
@@ -139,11 +156,14 @@ export function SimulatorView({
 
     setSubmitting(true);
     try {
-      const contract = await apiRequest<{ contract_code: string }>('/api/contracts', {
-        method: 'POST',
-        body: JSON.stringify({
-          client_id: Number(clientId),
-          device_id: currentDevice.id,
+      const contract = await createContractSaleInStore({
+        uid,
+        storeConfig,
+        smtpConfig,
+        client: selectedClient,
+        device: currentDevice,
+        existingContractsCount: contractsCount,
+        input: {
           down_payment: Number(downPayment || 0),
           installments_count: Number(installmentsCount),
           interest_rate: Number(interestRate || 0),
@@ -151,7 +171,7 @@ export function SimulatorView({
           rate_mode: rateMode,
           first_due_date: firstDueDate,
           payment_method: paymentMethod,
-        }),
+        },
       });
       onNotify(`Venda ${contract.contract_code} confirmada e parcelas geradas.`);
       await onSaleConfirmed();

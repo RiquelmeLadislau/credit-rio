@@ -592,48 +592,29 @@ export async function generateReportPdf(payload: ReportDataPayload): Promise<Buf
   });
 }
 
-export async function generateReceiptPdf(receiptCode: string): Promise<Buffer> {
-  const db = getDb();
-  const payment = db
-    .prepare(
-      `SELECT p.*, i.installment_number, i.amount as installment_amount, i.paid_amount as total_installment_paid,
-              i.due_date, ct.contract_code, ct.installments_count, ct.device_snapshot_name,
-              c.full_name as client_name, c.cpf as client_cpf, c.phone as client_phone
-       FROM payments_history p
-       JOIN installments i ON i.id = p.installment_id
-       JOIN contracts ct ON ct.id = p.contract_id
-       JOIN clients c ON c.id = ct.client_id
-       WHERE p.receipt_code = ?`,
-    )
-    .get(receiptCode) as
-    | {
-        receipt_code: string;
-        amount_paid: number;
-        payment_method: string;
-        paid_at: string;
-        notes: string | null;
-        installment_number: number;
-        installment_amount: number;
-        total_installment_paid: number;
-        due_date: string;
-        contract_code: string;
-        installments_count: number;
-        device_snapshot_name: string;
-        client_name: string;
-        client_cpf: string;
-        client_phone: string;
-      }
-    | undefined;
+export interface ReceiptPdfInput {
+  receipt_code: string;
+  amount_paid: number;
+  payment_method: string;
+  paid_at: string;
+  notes: string | null;
+  installment_number: number;
+  installment_amount: number;
+  total_installment_paid: number;
+  due_date: string;
+  contract_code: string;
+  installments_count: number;
+  device_snapshot_name: string;
+  client_name: string;
+  client_cpf: string;
+  client_phone: string;
+}
 
-  if (!payment) {
-    throw new Error('Recibo não encontrado.');
-  }
-
-  const admin = db.prepare('SELECT store_name FROM admin_config WHERE id = 1').get() as
-    | { store_name: string }
-    | undefined;
-  const storeName = admin?.store_name || 'CrediCell Celulares';
-
+export async function generateReceiptPdfFromPayload(
+  storeName: string,
+  payment: ReceiptPdfInput,
+): Promise<Buffer> {
+  const cleanStoreName = storeName.trim() || 'CrediCell Celulares';
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A5', margin: 32 });
     const chunks: Buffer[] = [];
@@ -641,7 +622,7 @@ export async function generateReceiptPdf(receiptCode: string): Promise<Buffer> {
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
 
-    doc.fontSize(15).fillColor('#0F172A').text(storeName);
+    doc.fontSize(15).fillColor('#0F172A').text(cleanStoreName);
     doc.fontSize(10).fillColor('#475569').text('RECIBO DE PAGAMENTO DE CREDIÁRIO');
     doc.moveDown(0.5);
     doc.moveTo(32, doc.y).lineTo(doc.page.width - 32, doc.y).strokeColor('#CBD5E1').stroke();
@@ -655,10 +636,16 @@ export async function generateReceiptPdf(receiptCode: string): Promise<Buffer> {
       ['Telefone', payment.client_phone],
       ['Contrato', payment.contract_code],
       ['Aparelho', payment.device_snapshot_name],
-      ['Parcela Referente', `${payment.installment_number} de ${payment.installments_count} (Venc. ${formatDateBR(payment.due_date)})`],
+      [
+        'Parcela Referente',
+        `${payment.installment_number} de ${payment.installments_count} (Venc. ${formatDateBR(payment.due_date)})`,
+      ],
       ['Forma de Pagamento', payment.payment_method],
       ['Valor Recebido Neste Ato', formatBRL(payment.amount_paid)],
-      ['Total Pago na Parcela', `${formatBRL(payment.total_installment_paid)} / ${formatBRL(payment.installment_amount)}`],
+      [
+        'Total Pago na Parcela',
+        `${formatBRL(payment.total_installment_paid)} / ${formatBRL(payment.installment_amount)}`,
+      ],
     ];
 
     rows.forEach(([label, val]) => {
@@ -679,4 +666,31 @@ export async function generateReceiptPdf(receiptCode: string): Promise<Buffer> {
 
     doc.end();
   });
+}
+
+export async function generateReceiptPdf(receiptCode: string): Promise<Buffer> {
+  const db = getDb();
+  const payment = db
+    .prepare(
+      `SELECT p.*, i.installment_number, i.amount as installment_amount, i.paid_amount as total_installment_paid,
+              i.due_date, ct.contract_code, ct.installments_count, ct.device_snapshot_name,
+              c.full_name as client_name, c.cpf as client_cpf, c.phone as client_phone
+       FROM payments_history p
+       JOIN installments i ON i.id = p.installment_id
+       JOIN contracts ct ON ct.id = p.contract_id
+       JOIN clients c ON c.id = ct.client_id
+       WHERE p.receipt_code = ?`,
+    )
+    .get(receiptCode) as ReceiptPdfInput | undefined;
+
+  if (!payment) {
+    throw new Error('Recibo não encontrado.');
+  }
+
+  const admin = db.prepare('SELECT store_name FROM admin_config WHERE id = 1').get() as
+    | { store_name: string }
+    | undefined;
+  const storeName = admin?.store_name || 'CrediCell Celulares';
+
+  return generateReceiptPdfFromPayload(storeName, payment);
 }

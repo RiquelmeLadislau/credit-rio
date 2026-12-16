@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Edit3, Eye, FileText, Plus, Search, Trash2, UserCheck, Users, X } from 'lucide-react';
-import { apiRequest, downloadProtectedFile } from '../api/client';
+import { downloadProtectedFile } from '../api/client';
+import {
+  buildClientProfileDetail,
+  deleteClientInStore,
+  saveClientInStore,
+  type StoreSnapshot,
+} from '../services/firestoreStore';
 import {
   areAllVisibleSelected,
   areSomeVisibleSelected,
@@ -9,12 +15,14 @@ import {
   toggleClientSelection,
   toggleSelectAllVisible,
 } from '../shared/clientSelection';
+import { buildSelectedClientsReportDataFromCollections } from '../shared/reportBuilder';
 import type { ClientProfileDetail, ClientSummaryRow } from '../shared/types';
 import { formatBRL, formatCpf, formatDateBR, formatPhone, isValidCpf } from '../shared/validators';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface ClientsViewProps {
-  clients: ClientSummaryRow[];
+  uid: string;
+  snapshot: StoreSnapshot;
   selectedClientId: number | null;
   onSelectClientId: (id: number | null) => void;
   onRefresh: () => Promise<void>;
@@ -23,29 +31,33 @@ interface ClientsViewProps {
 }
 
 export function ClientsView({
-  clients,
+  uid,
+  snapshot,
   selectedClientId,
   onSelectClientId,
   onRefresh,
   onGoToInstallments,
   onNotify,
 }: ClientsViewProps) {
+  const clients = snapshot.clients;
   const [search, setSearch] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ClientSummaryRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ClientSummaryRow | null>(null);
   const [saving, setSaving] = useState(false);
-  const [profileDetail, setProfileDetail] = useState<ClientProfileDetail | null>(null);
-  const [loadingProfile, setLoadingProfile] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [exportingPdf, setExportingPdf] = useState(false);
   const selectAllRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (selectedClientId && profileDetail?.client.id !== selectedClientId) {
-      void openClientProfile(selectedClientId);
+  const profileDetail: ClientProfileDetail | null = useMemo(() => {
+    if (selectedClientId === null) return null;
+    try {
+      return buildClientProfileDetail(snapshot, selectedClientId);
+    } catch {
+      return null;
     }
-  }, [selectedClientId]);
+  }, [snapshot, selectedClientId]);
+  const loadingProfile = false;
 
   useEffect(() => {
     setSelectedIds((prev) => {
@@ -106,12 +118,22 @@ export function ClientsView({
     if (selectedIds.length === 0) return;
     setExportingPdf(true);
     try {
+      const report = buildSelectedClientsReportDataFromCollections({
+        rawClientIds: selectedIds,
+        clients: snapshot.rawClients,
+        contracts: snapshot.contracts,
+        installments: snapshot.installments,
+      });
       await downloadProtectedFile(
-        '/api/clients/report/pdf',
+        '/api/reports/export',
         'relatorio-clientes-selecionados.pdf',
         {
           method: 'POST',
-          body: JSON.stringify({ clientIds: selectedIds }),
+          body: JSON.stringify({
+            format: 'pdf',
+            filenameBase: 'relatorio-clientes-selecionados',
+            report,
+          }),
         },
       );
       onNotify(
@@ -125,17 +147,8 @@ export function ClientsView({
     }
   }
 
-  async function openClientProfile(clientId: number) {
+  function openClientProfile(clientId: number) {
     onSelectClientId(clientId);
-    setLoadingProfile(true);
-    try {
-      const detail = await apiRequest<ClientProfileDetail>(`/api/clients/${clientId}`);
-      setProfileDetail(detail);
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-    } finally {
-      setLoadingProfile(false);
-    }
   }
 
   function openCreateModal() {
@@ -181,22 +194,19 @@ export function ClientsView({
         address: address.trim(),
         notes: notes.trim(),
       };
-      if (editing) {
-        await apiRequest(`/api/clients/${editing.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        });
-        onNotify(`Cliente "${payload.full_name}" atualizado.`);
-        if (profileDetail && profileDetail.client.id === editing.id) {
-          void openClientProfile(editing.id);
-        }
-      } else {
-        await apiRequest('/api/clients', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-        onNotify(`Cliente "${payload.full_name}" cadastrado com sucesso.`);
-      }
+      await saveClientInStore({
+        uid,
+        storeConfig: snapshot.storeConfig,
+        smtpConfig: snapshot.smtpConfig,
+        existingClients: snapshot.rawClients,
+        editingClient: editing,
+        input: payload,
+      });
+      onNotify(
+        editing
+          ? `Cliente "${payload.full_name}" atualizado.`
+          : `Cliente "${payload.full_name}" cadastrado com sucesso.`,
+      );
       setModalOpen(false);
       await onRefresh();
     } catch (err) {
@@ -210,10 +220,13 @@ export function ClientsView({
     if (!deleteTarget) return;
     setSaving(true);
     try {
-      await apiRequest(`/api/clients/${deleteTarget.id}`, { method: 'DELETE' });
+      await deleteClientInStore({
+        uid,
+        client: deleteTarget,
+        contracts: snapshot.contracts,
+      });
       onNotify(`Cliente "${deleteTarget.full_name}" excluído.`);
       if (profileDetail?.client.id === deleteTarget.id) {
-        setProfileDetail(null);
         onSelectClientId(null);
       }
       setDeleteTarget(null);
@@ -433,7 +446,7 @@ export function ClientsView({
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
-                            onClick={() => void openClientProfile(c.id)}
+                            onClick={() => openClientProfile(c.id)}
                             aria-label={`Abrir ficha de ${c.full_name}`}
                             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
                           >
@@ -525,7 +538,6 @@ export function ClientsView({
                         type="button"
                         onClick={() => {
                           const targetName = profileDetail.client.full_name;
-                          setProfileDetail(null);
                           onSelectClientId(null);
                           onGoToInstallments(targetName);
                         }}
@@ -536,7 +548,6 @@ export function ClientsView({
                       <button
                         type="button"
                         onClick={() => {
-                          setProfileDetail(null);
                           onSelectClientId(null);
                         }}
                         aria-label="Fechar ficha do cliente"

@@ -1,10 +1,16 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
-  Check,
-  Copy,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  sendPasswordResetEmail,
+  updatePassword,
+  type User,
+} from 'firebase/auth';
+import {
+  CheckCircle2,
+  Cloud,
   Database,
   Download,
-  HardDriveDownload,
   KeyRound,
   Mail,
   RefreshCw,
@@ -12,33 +18,24 @@ import {
   Server,
   Shield,
 } from 'lucide-react';
-import { apiRequest, downloadProtectedFile, getAuthToken, setAuthToken } from '../api/client';
-import { DEFAULT_EMAIL_PREFS, maskEmail } from '../shared/emailAccount';
-import type {
-  AuditLog,
-  EmailAccountSettingsResponse,
-  EmailLogItem,
-  EmailRealtimePreferences,
-} from '../shared/types';
+import { apiRequest } from '../api/client';
+import { auth } from '../firebase';
+import {
+  exportStoreBackupJson,
+  recordEmailLogDoc,
+  saveSmtpConfigInStore,
+  updateStoreAccountInStore,
+  type StoreSnapshot,
+} from '../services/firestoreStore';
+import type { EmailLogItem, EmailRealtimePreferences } from '../shared/types';
 import { formatDateBR } from '../shared/validators';
 import { CollectionTemplatesSection } from './CollectionTemplatesSection';
 
-interface BackupFile {
-  name: string;
-  size_bytes: number;
-  created_at: string;
-}
-
 interface SecurityViewProps {
-  storeName: string;
-  envManaged: boolean;
-  onStoreNameChanged: (nextName: string) => void;
-  onAccountUpdated?: (meta: {
-    storeName: string;
-    emailConfigured: boolean;
-    maskedEmail: string;
-    smtpConfigured: boolean;
-  }) => void;
+  uid: string;
+  firebaseUser: User;
+  snapshot: StoreSnapshot;
+  onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
 
@@ -51,154 +48,93 @@ interface SmtpTestFeedback {
 }
 
 export function SecurityView({
-  storeName,
-  envManaged,
-  onStoreNameChanged,
-  onAccountUpdated,
+  uid,
+  firebaseUser,
+  snapshot,
+  onRefresh,
   onNotify,
 }: SecurityViewProps) {
-  const [logs, setLogs] = useState<AuditLog[]>([]);
-  const [backups, setBackups] = useState<BackupFile[]>([]);
-  const [creatingBackup, setCreatingBackup] = useState(false);
-
+  const logs = snapshot.auditLogs;
+  const recentEmails = snapshot.emailLogs;
+  const [exportingBackup, setExportingBackup] = useState(false);
   const [subTab, setSubTab] = useState<AccountSubTab>('account');
 
   // Unified store account + email state
-  const [nextStoreName, setNextStoreName] = useState(storeName);
-  const [adminEmail, setAdminEmail] = useState('');
-  const [emailRealtimeEnabled, setEmailRealtimeEnabled] = useState(true);
-  const [prefs, setPrefs] = useState<EmailRealtimePreferences>({ ...DEFAULT_EMAIL_PREFS });
+  const [nextStoreName, setNextStoreName] = useState(snapshot.storeConfig.storeName);
+  const [adminEmail, setAdminEmail] = useState(snapshot.storeConfig.adminEmail);
+  const [emailRealtimeEnabled, setEmailRealtimeEnabled] = useState(
+    snapshot.storeConfig.emailRealtimeEnabled,
+  );
+  const [prefs, setPrefs] = useState<EmailRealtimePreferences>(snapshot.storeConfig.emailPrefs);
 
-  // Dedicated SMTP config state (/api/security/smtp)
-  const [smtpHost, setSmtpHost] = useState('');
-  const [smtpPort, setSmtpPort] = useState('465');
-  const [smtpSecure, setSmtpSecure] = useState(true);
-  const [smtpUser, setSmtpUser] = useState('');
+  // Cloud SMTP config state
+  const [smtpHost, setSmtpHost] = useState(snapshot.smtpConfig.host);
+  const [smtpPort, setSmtpPort] = useState(String(snapshot.smtpConfig.port || 465));
+  const [smtpSecure, setSmtpSecure] = useState(snapshot.smtpConfig.secure);
+  const [smtpUser, setSmtpUser] = useState(snapshot.smtpConfig.user);
   const [smtpPassword, setSmtpPassword] = useState('');
-  const [smtpFrom, setSmtpFrom] = useState('');
-  const [smtpTestRecipient, setSmtpTestRecipient] = useState('');
-  const [smtpHasPassword, setSmtpHasPassword] = useState(false);
-  const [smtpEnvManaged, setSmtpEnvManaged] = useState(false);
-  const [smtpConfigured, setSmtpConfigured] = useState(false);
+  const [smtpFrom, setSmtpFrom] = useState(snapshot.smtpConfig.from);
+  const [smtpTestRecipient, setSmtpTestRecipient] = useState(
+    snapshot.storeConfig.adminEmail || snapshot.smtpConfig.user || '',
+  );
   const [savingSmtp, setSavingSmtp] = useState(false);
   const [testingSmtp, setTestingSmtp] = useState(false);
   const [smtpFeedback, setSmtpFeedback] = useState<SmtpTestFeedback | null>(null);
 
-  const [recentEmails, setRecentEmails] = useState<EmailLogItem[]>([]);
   const [savingAccount, setSavingAccount] = useState(false);
 
-  // Password & recovery key state
+  // Firebase Auth password management
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [savingPassword, setSavingPassword] = useState(false);
-  const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState('');
-  const [generatingRecovery, setGeneratingRecovery] = useState(false);
-  const [copiedRecovery, setCopiedRecovery] = useState(false);
-
-  const loadSecurityData = useCallback(async () => {
-    try {
-      const [auditData, backupList, accountData, smtpData] = await Promise.all([
-        apiRequest<AuditLog[]>('/api/audit-logs'),
-        apiRequest<BackupFile[]>('/api/backup/list'),
-        apiRequest<EmailAccountSettingsResponse>('/api/account/email-settings'),
-        apiRequest<{
-          host: string;
-          port: number;
-          secure: boolean;
-          user: string;
-          from: string;
-          hasPassword: boolean;
-          envManaged: boolean;
-          configured: boolean;
-          adminEmail: string;
-        }>('/api/security/smtp'),
-      ]);
-      setLogs(auditData);
-      setBackups(backupList);
-      setNextStoreName(accountData.storeName);
-      setAdminEmail(accountData.adminEmail);
-      setEmailRealtimeEnabled(accountData.emailRealtimeEnabled);
-      setPrefs(accountData.prefs);
-      setSmtpHost(smtpData.host);
-      setSmtpPort(String(smtpData.port || 465));
-      setSmtpSecure(smtpData.secure);
-      setSmtpUser(smtpData.user);
-      setSmtpFrom(smtpData.from);
-      setSmtpHasPassword(smtpData.hasPassword);
-      setSmtpEnvManaged(smtpData.envManaged);
-      setSmtpConfigured(smtpData.configured);
-      setSmtpTestRecipient((prev) => prev || smtpData.adminEmail || smtpData.user || '');
-      setRecentEmails(accountData.recentEmails);
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-    }
-  }, [onNotify]);
+  const [sendingResetEmail, setSendingResetEmail] = useState(false);
 
   useEffect(() => {
-    void loadSecurityData();
-  }, [loadSecurityData]);
+    setNextStoreName(snapshot.storeConfig.storeName);
+    setAdminEmail(snapshot.storeConfig.adminEmail);
+    setEmailRealtimeEnabled(snapshot.storeConfig.emailRealtimeEnabled);
+    setPrefs(snapshot.storeConfig.emailPrefs);
+    setSmtpHost(snapshot.smtpConfig.host);
+    setSmtpPort(String(snapshot.smtpConfig.port || 465));
+    setSmtpSecure(snapshot.smtpConfig.secure);
+    setSmtpUser(snapshot.smtpConfig.user);
+    setSmtpFrom(snapshot.smtpConfig.from);
+    setSmtpTestRecipient(
+      (prev) => prev || snapshot.storeConfig.adminEmail || snapshot.smtpConfig.user || '',
+    );
+  }, [snapshot]);
 
-  async function handleCreateSnapshot() {
-    setCreatingBackup(true);
+  const hasPasswordProvider = firebaseUser.providerData.some((p) => p.providerId === 'password');
+  const hasGoogleProvider = firebaseUser.providerData.some((p) => p.providerId === 'google.com');
+  const smtpHasPassword = Boolean(snapshot.smtpConfig.encryptedPassword);
+  const smtpConfigured = snapshot.smtpConfig.configured;
+
+  async function handleExportCloudBackup() {
+    setExportingBackup(true);
     try {
-      const res = await apiRequest<{ filename: string }>('/api/backup/snapshot', { method: 'POST' });
-      onNotify(`Backup "${res.filename}" salvo com sucesso.`);
-      await loadSecurityData();
+      const filename = await exportStoreBackupJson({ uid, snapshot });
+      onNotify(`Backup em nuvem "${filename}" exportado com sucesso.`);
+      await onRefresh();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
-      setCreatingBackup(false);
-    }
-  }
-
-  async function handleDownloadCurrentDb() {
-    try {
-      await downloadProtectedFile('/api/backup/download', 'crediario-backup.db');
-      await loadSecurityData();
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
+      setExportingBackup(false);
     }
   }
 
   async function saveUnifiedSettings(successMessage: string) {
     setSavingAccount(true);
     try {
-      const res = await apiRequest<{
-        ok: boolean;
-        token?: string;
-        storeName: string;
-        adminEmail: string;
-        emailConfigured: boolean;
-        smtpConfigured: boolean;
-      }>('/api/account/email-settings', {
-        method: 'PUT',
-        body: JSON.stringify({
-          storeName: nextStoreName,
-          adminEmail,
-          emailRealtimeEnabled,
-          prefs,
-          smtp: {
-            host: smtpHost,
-            port: Number(smtpPort) || 465,
-            secure: smtpSecure,
-            user: smtpUser,
-            from: smtpFrom,
-          },
-        }),
-      });
-      if (res.token && getAuthToken()) {
-        setAuthToken(res.token);
-      }
-      onStoreNameChanged(res.storeName);
-      onAccountUpdated?.({
-        storeName: res.storeName,
-        emailConfigured: res.emailConfigured,
-        maskedEmail: maskEmail(res.adminEmail),
-        smtpConfigured: res.smtpConfigured,
+      await updateStoreAccountInStore({
+        uid,
+        storeName: nextStoreName,
+        adminEmail,
+        emailRealtimeEnabled,
+        emailPrefs: prefs,
       });
       onNotify(successMessage);
-      await loadSecurityData();
+      await onRefresh();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -208,7 +144,7 @@ export function SecurityView({
 
   async function handleSaveAccount(e: FormEvent) {
     e.preventDefault();
-    await saveUnifiedSettings('Dados da loja e e-mail principal atualizados.');
+    await saveUnifiedSettings('Dados da loja e e-mail de alertas atualizados.');
   }
 
   async function handleSaveRealtime(e: FormEvent) {
@@ -221,36 +157,25 @@ export function SecurityView({
     setSavingSmtp(true);
     setSmtpFeedback(null);
     try {
-      const res = await apiRequest<{
-        ok: boolean;
-        configured: boolean;
-        hasPassword: boolean;
-      }>('/api/security/smtp', {
-        method: 'PUT',
-        body: JSON.stringify({
+      const saved = await saveSmtpConfigInStore({
+        uid,
+        current: snapshot.smtpConfig,
+        input: {
           host: smtpHost,
           port: Number(smtpPort) || 465,
           secure: smtpSecure,
           user: smtpUser,
           password: smtpPassword || undefined,
           from: smtpFrom,
-        }),
+        },
       });
       setSmtpPassword('');
-      setSmtpHasPassword(res.hasPassword);
-      setSmtpConfigured(res.configured);
-      onAccountUpdated?.({
-        storeName: nextStoreName,
-        emailConfigured: Boolean(adminEmail),
-        maskedEmail: maskEmail(adminEmail),
-        smtpConfigured: res.configured,
-      });
       onNotify(
-        res.configured
-          ? 'Credenciais SMTP salvas com criptografia no servidor.'
+        saved.configured
+          ? 'Credenciais SMTP criptografadas e salvas na nuvem.'
           : 'Configurações SMTP atualizadas.',
       );
-      await loadSecurityData();
+      await onRefresh();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -262,28 +187,35 @@ export function SecurityView({
     setTestingSmtp(true);
     setSmtpFeedback(null);
     try {
-      const res = await apiRequest<{ ok: boolean; message: string; log: EmailLogItem }>(
-        '/api/security/smtp/test',
-        {
-          method: 'POST',
-          body: JSON.stringify({
+      const res = await apiRequest<{
+        ok: boolean;
+        message: string;
+        log: Omit<EmailLogItem, 'id'>;
+      }>('/api/security/smtp/test-stateless', {
+        method: 'POST',
+        body: JSON.stringify({
+          storeName: nextStoreName || snapshot.storeConfig.storeName,
+          adminEmail,
+          to: smtpTestRecipient || adminEmail || smtpUser || undefined,
+          smtp: {
             host: smtpHost || undefined,
             port: Number(smtpPort) || 465,
             secure: smtpSecure,
             user: smtpUser || undefined,
             password: smtpPassword || undefined,
+            encryptedPassword: !smtpPassword ? snapshot.smtpConfig.encryptedPassword : undefined,
             from: smtpFrom || undefined,
-            to: smtpTestRecipient || adminEmail || smtpUser || undefined,
-          }),
-        },
-      );
+          },
+        }),
+      });
+      await recordEmailLogDoc(uid, res.log).catch(() => {});
       setSmtpFeedback({
         ok: res.ok,
         message: res.message,
         recipient: res.log.recipient,
       });
       onNotify(res.message, res.ok ? 'success' : 'error');
-      await loadSecurityData();
+      await onRefresh();
     } catch (err) {
       const msg = (err as Error).message;
       setSmtpFeedback({ ok: false, message: msg });
@@ -295,8 +227,12 @@ export function SecurityView({
 
   async function handleChangePassword(e: FormEvent) {
     e.preventDefault();
-    if (newPassword.trim().length < 4) {
-      onNotify('A nova senha deve ter pelo menos 4 caracteres.', 'error');
+    if (!firebaseUser.email) {
+      onNotify('Esta conta não possui um e-mail vinculado para alteração de senha.', 'error');
+      return;
+    }
+    if (newPassword.trim().length < 6) {
+      onNotify('A nova senha deve ter pelo menos 6 caracteres.', 'error');
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -306,55 +242,35 @@ export function SecurityView({
 
     setSavingPassword(true);
     try {
-      const res = await apiRequest<{ storeName: string; token?: string }>('/api/auth/change-password', {
-        method: 'POST',
-        body: JSON.stringify({
-          currentPassword,
-          newPassword,
-          storeName: nextStoreName,
-        }),
-      });
-      if (res.token && getAuthToken()) {
-        setAuthToken(res.token);
-      }
+      const cred = EmailAuthProvider.credential(firebaseUser.email, currentPassword);
+      await reauthenticateWithCredential(firebaseUser, cred);
+      await updatePassword(firebaseUser, newPassword.trim());
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
-      onStoreNameChanged(res.storeName);
-      onNotify('Senha administrativa alterada com segurança.');
-      await loadSecurityData();
+      onNotify('Senha da conta alterada com segurança.');
     } catch (err) {
-      onNotify((err as Error).message, 'error');
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        onNotify('A senha atual informada está incorreta.', 'error');
+      } else {
+        onNotify((err as Error).message, 'error');
+      }
     } finally {
       setSavingPassword(false);
     }
   }
 
-  async function handleGenerateRecoveryKey() {
-    setGeneratingRecovery(true);
-    setCopiedRecovery(false);
+  async function handleSendPasswordResetEmail() {
+    if (!firebaseUser.email) return;
+    setSendingResetEmail(true);
     try {
-      const res = await apiRequest<{ recoveryKey: string }>('/api/auth/recovery-key', {
-        method: 'POST',
-      });
-      setGeneratedRecoveryKey(res.recoveryKey);
-      onNotify('Chave de recuperação gerada. Guarde-a em local seguro.');
-      await loadSecurityData();
+      await sendPasswordResetEmail(auth, firebaseUser.email);
+      onNotify(`Enviamos um link para redefinir/definir senha em ${firebaseUser.email}.`);
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
-      setGeneratingRecovery(false);
-    }
-  }
-
-  async function handleCopyRecoveryKey() {
-    if (!generatedRecoveryKey) return;
-    try {
-      await navigator.clipboard.writeText(generatedRecoveryKey);
-      setCopiedRecovery(true);
-      setTimeout(() => setCopiedRecovery(false), 2500);
-    } catch {
-      onNotify('Copie a chave manualmente antes de sair desta página.', 'error');
+      setSendingResetEmail(false);
     }
   }
 
@@ -379,74 +295,67 @@ export function SecurityView({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Backup Section */}
+        {/* Cloud Backup Section */}
         <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800/90 dark:bg-[#0E1525] lg:col-span-5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-50 text-teal-700 dark:bg-teal-500/15 dark:text-teal-400">
-              <Database className="h-4 w-4" />
+              <Cloud className="h-4 w-4" />
             </div>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Backup Permanente (SQLite)</h3>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Backup em Nuvem (Firestore / JSON)
+            </h3>
           </div>
           <p className="mt-2 text-sm font-normal leading-relaxed text-slate-600 dark:text-slate-400">
-            Gere cópias de segurança locais do banco de dados ou baixe o arquivo .db para armazenamento externo.
+            Seus dados ficam sincronizados continuamente na nuvem por conta. Exporte uma cópia completa em JSON quando quiser.
           </p>
 
           <div className="mt-4 flex flex-wrap gap-3">
             <button
               type="button"
-              disabled={creatingBackup}
-              onClick={() => void handleCreateSnapshot()}
+              disabled={exportingBackup}
+              onClick={() => void handleExportCloudBackup()}
               className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
             >
-              <HardDriveDownload className="h-4 w-4" />
-              <span>{creatingBackup ? 'Gerando backup...' : 'Criar Backup Local'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleDownloadCurrentDb()}
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-200 dark:hover:bg-slate-800"
-            >
               <Download className="h-4 w-4" />
-              <span>Baixar Banco (.db)</span>
+              <span>{exportingBackup ? 'Exportando JSON...' : 'Exportar Backup Completo (.json)'}</span>
             </button>
           </div>
 
-          <div className="mt-5">
-            <h4 className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-              Cópias Salvas ({backups.length})
-            </h4>
-            {backups.length === 0 ? (
-              <p className="mt-2 text-sm font-normal text-slate-600 dark:text-slate-400">
-                Nenhuma cópia de backup gerada até o momento.
-              </p>
-            ) : (
-              <div className="mt-2 max-h-60 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200/90 dark:divide-slate-800 dark:border-slate-800">
-                {backups.map((b) => (
-                  <div key={b.name} className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm">
-                    <div className="min-w-0">
-                      <p className="truncate font-mono text-xs font-medium text-slate-800 dark:text-slate-200">
-                        {b.name}
-                      </p>
-                      <p className="text-xs text-slate-600 tabular-nums dark:text-slate-400">
-                        {formatDateBR(b.created_at)} · {(b.size_bytes / 1024).toFixed(1)} KB
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void downloadProtectedFile(`/api/backup/file/${b.name}`, b.name)}
-                      className="shrink-0 font-semibold text-teal-700 hover:underline dark:text-teal-400"
-                    >
-                      Baixar
-                    </button>
-                  </div>
-                ))}
+          <div className="mt-5 rounded-xl border border-slate-200/90 bg-[#F8FAFC] p-4 dark:border-slate-800 dark:bg-[#141D30]">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 className="h-4 w-4" />
+              <span>Banco em Nuvem Sincronizado</span>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <div className="flex items-center justify-between rounded-lg bg-white px-3 py-2 dark:bg-[#0E1525]">
+                <span>Aparelhos</span>
+                <strong className="font-mono">{snapshot.devices.length}</strong>
               </div>
-            )}
+              <div className="flex items-center justify-between rounded-lg bg-white px-3 py-2 dark:bg-[#0E1525]">
+                <span>Produtos</span>
+                <strong className="font-mono">{snapshot.products.length}</strong>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-white px-3 py-2 dark:bg-[#0E1525]">
+                <span>Clientes</span>
+                <strong className="font-mono">{snapshot.clients.length}</strong>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-white px-3 py-2 dark:bg-[#0E1525]">
+                <span>Contratos</span>
+                <strong className="font-mono">{snapshot.contracts.length}</strong>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-white px-3 py-2 dark:bg-[#0E1525]">
+                <span>Parcelas</span>
+                <strong className="font-mono">{snapshot.installments.length}</strong>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-white px-3 py-2 dark:bg-[#0E1525]">
+                <span>Pagamentos</span>
+                <strong className="font-mono">{snapshot.payments.length}</strong>
+              </div>
+            </div>
           </div>
         </section>
 
-        {/* Unified Single-Store Account, Password & Real-Time Email Space */}
+        {/* Store Account, Firebase Password & Real-Time Email Space */}
         <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800/90 dark:bg-[#0E1525] lg:col-span-7">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -455,10 +364,10 @@ export function SecurityView({
               </div>
               <div>
                 <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Conta Única da Loja, Senha &amp; E-mail em Tempo Real
+                  Conta da Loja, Acesso &amp; E-mail em Tempo Real
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Espaço único para alterar e-mail, senha e preferências de envio sempre que quiser.
+                  Gerencie o nome da loja nos recibos, o e-mail de alertas e as credenciais de login.
                 </p>
               </div>
             </div>
@@ -484,7 +393,7 @@ export function SecurityView({
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
-              Conta e Senha
+              Conta e Acesso
             </button>
             <button
               type="button"
@@ -529,7 +438,7 @@ export function SecurityView({
                   </div>
                   <div>
                     <label htmlFor="sec-email" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                      E-mail da Loja (Login e Alertas)
+                      E-mail para Receber Alertas
                     </label>
                     <input
                       id="sec-email"
@@ -559,22 +468,24 @@ export function SecurityView({
                     disabled={savingAccount}
                     className="rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
                   >
-                    {savingAccount ? 'Salvando...' : 'Salvar Conta e E-mail'}
+                    {savingAccount ? 'Salvando...' : 'Salvar Dados da Loja'}
                   </button>
                 </div>
               </form>
 
               <div className="border-t border-slate-100 pt-4 dark:border-slate-800">
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
-                  <KeyRound className="h-4 w-4 text-teal-700 dark:text-teal-400" />
-                  <span>Alterar Senha Administrativa</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
+                    <KeyRound className="h-4 w-4 text-teal-700 dark:text-teal-400" />
+                    <span>Segurança da Conta</span>
+                  </div>
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Conectado como <strong className="text-slate-700 dark:text-slate-200">{firebaseUser.email}</strong>
+                    {hasGoogleProvider ? ' (Google)' : hasPasswordProvider ? ' (E-mail e senha)' : ''}
+                  </span>
                 </div>
 
-                {envManaged ? (
-                  <p className="mt-3 rounded-xl bg-[#F8FAFC] p-3.5 text-sm text-slate-600 dark:bg-[#141D30] dark:text-slate-400">
-                    A senha de acesso é gerenciada pela variável de ambiente do servidor.
-                  </p>
-                ) : (
+                {hasPasswordProvider ? (
                   <form onSubmit={handleChangePassword} className="mt-3 space-y-3">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <div>
@@ -599,7 +510,7 @@ export function SecurityView({
                           type="password"
                           value={newPassword}
                           onChange={(e) => setNewPassword(e.target.value)}
-                          placeholder="Mínimo 4 caracteres"
+                          placeholder="Mínimo 6 caracteres"
                           className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100 dark:placeholder:text-slate-500"
                           required
                         />
@@ -631,28 +542,26 @@ export function SecurityView({
 
                       <button
                         type="button"
-                        disabled={generatingRecovery}
-                        onClick={() => void handleGenerateRecoveryKey()}
+                        disabled={sendingResetEmail}
+                        onClick={() => void handleSendPasswordResetEmail()}
                         className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
                       >
-                        {generatingRecovery ? 'Gerando...' : 'Gerar Chave de Recuperação'}
+                        {sendingResetEmail ? 'Enviando...' : 'Enviar E-mail de Redefinição de Senha'}
                       </button>
                     </div>
                   </form>
-                )}
-
-                {generatedRecoveryKey && (
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 dark:border-teal-500/30 dark:bg-teal-950/35">
-                    <code className="font-mono text-xs font-bold tracking-wider text-teal-900 dark:text-teal-200">
-                      {generatedRecoveryKey}
-                    </code>
+                ) : (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#F8FAFC] p-3.5 text-sm text-slate-600 dark:bg-[#141D30] dark:text-slate-300">
+                    <p className="text-xs leading-relaxed">
+                      Sua conta está protegida pelo login com Google. Caso deseje definir uma senha adicional para o mesmo e-mail, solicite um link por e-mail.
+                    </p>
                     <button
                       type="button"
-                      onClick={() => void handleCopyRecoveryKey()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-teal-800 shadow-sm hover:bg-teal-50 dark:bg-[#0E1525] dark:text-teal-300"
+                      disabled={sendingResetEmail}
+                      onClick={() => void handleSendPasswordResetEmail()}
+                      className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-[#0E1525] dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
                     >
-                      {copiedRecovery ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                      <span>{copiedRecovery ? 'Copiada' : 'Copiar'}</span>
+                      {sendingResetEmail ? 'Enviando...' : 'Enviar E-mail de Redefinição de Senha'}
                     </button>
                   </div>
                 )}
@@ -672,7 +581,7 @@ export function SecurityView({
                     ['payments', 'Baixas e recebimentos de parcelas'],
                     ['clients', 'Cadastro e edição de clientes'],
                     ['stockAlerts', 'Alertas de estoque baixo ou esgotado'],
-                    ['securityAndBackups', 'Senhas, recuperação e backups SQLite'],
+                    ['securityAndBackups', 'Alterações de segurança e backups'],
                     ['clientReceipts', 'Enviar cópia ao e-mail do cliente'],
                   ].map(([key, label]) => (
                     <label
@@ -715,11 +624,11 @@ export function SecurityView({
             <div className="mt-5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs text-slate-600 dark:text-slate-400">
-                  Disparos gerados em tempo real para vendas, baixas, cadastros e segurança.
+                  Disparos gerados em tempo real para vendas, baixas, cadastros e testes SMTP.
                 </p>
                 <button
                   type="button"
-                  onClick={() => void loadSecurityData()}
+                  onClick={() => void onRefresh()}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -772,7 +681,7 @@ export function SecurityView({
         </section>
       </div>
 
-      {/* Dedicated SMTP Configuration Section (/api/security/smtp) */}
+      {/* Dedicated SMTP Configuration Section */}
       <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800/90 dark:bg-[#0E1525]">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -789,199 +698,159 @@ export function SecurityView({
             </div>
           </div>
 
-          {!smtpEnvManaged && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => applySmtpPreset('gmail')}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                Gmail
-              </button>
-              <button
-                type="button"
-                onClick={() => applySmtpPreset('outlook')}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                Outlook
-              </button>
-              <button
-                type="button"
-                onClick={() => applySmtpPreset('custom')}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                Personalizado
-              </button>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => applySmtpPreset('gmail')}
+              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Gmail
+            </button>
+            <button
+              type="button"
+              onClick={() => applySmtpPreset('outlook')}
+              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Outlook
+            </button>
+            <button
+              type="button"
+              onClick={() => applySmtpPreset('custom')}
+              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Personalizado
+            </button>
+          </div>
         </div>
 
-        {smtpEnvManaged ? (
-          <div className="mt-4 space-y-4">
-            <div className="rounded-xl border border-slate-200/80 bg-[#F8FAFC] p-4 text-sm text-slate-700 dark:border-slate-800 dark:bg-[#141D30] dark:text-slate-300">
-              As credenciais SMTP estão configuradas pelas variáveis de ambiente do servidor (
-              <strong className="font-semibold">{smtpHost}</strong> · porta {smtpPort} · usuário{' '}
-              <strong className="font-semibold">{smtpUser}</strong>).
+        <form onSubmit={handleSaveSmtp} className="mt-5 space-y-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
+            <div className="sm:col-span-5">
+              <label htmlFor="smtp-host" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                Host SMTP
+              </label>
+              <input
+                id="smtp-host"
+                type="text"
+                value={smtpHost}
+                onChange={(e) => setSmtpHost(e.target.value)}
+                placeholder="smtp.gmail.com"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+                required
+              />
             </div>
 
-            <div className="flex flex-wrap items-end gap-3">
-              <div className="min-w-[240px] flex-1 max-w-sm">
-                <label
-                  htmlFor="smtp-test-recipient"
-                  className="block text-sm font-medium text-slate-700 dark:text-slate-300"
-                >
-                  E-mail para Receber Verificação
-                </label>
+            <div className="sm:col-span-2">
+              <label htmlFor="smtp-port" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                Porta
+              </label>
+              <input
+                id="smtp-port"
+                type="number"
+                min={1}
+                max={65535}
+                value={smtpPort}
+                onChange={(e) => setSmtpPort(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm tabular-nums focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+                required
+              />
+            </div>
+
+            <div className="flex items-end pb-2 sm:col-span-5">
+              <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm font-medium text-slate-700 dark:text-slate-300">
                 <input
-                  id="smtp-test-recipient"
-                  type="email"
-                  value={smtpTestRecipient}
-                  onChange={(e) => setSmtpTestRecipient(e.target.value)}
-                  placeholder={adminEmail || 'contato@sualoja.com'}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+                  id="smtp-secure"
+                  type="checkbox"
+                  checked={smtpSecure}
+                  onChange={(e) => setSmtpSecure(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
                 />
-              </div>
-              <button
-                type="button"
-                disabled={testingSmtp}
-                onClick={() => void handleTestSmtpConnection()}
-                className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
+                <span>Conexão segura SSL / TLS (recomendado na porta 465)</span>
+              </label>
+            </div>
+
+            <div className="sm:col-span-4">
+              <label htmlFor="smtp-user" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                Usuário SMTP
+              </label>
+              <input
+                id="smtp-user"
+                type="text"
+                value={smtpUser}
+                onChange={(e) => setSmtpUser(e.target.value)}
+                placeholder="contato@sualoja.com"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+                required
+              />
+            </div>
+
+            <div className="sm:col-span-4">
+              <label htmlFor="smtp-pass" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                Senha SMTP {smtpHasPassword ? '(salva)' : ''}
+              </label>
+              <input
+                id="smtp-pass"
+                type="password"
+                value={smtpPassword}
+                onChange={(e) => setSmtpPassword(e.target.value)}
+                placeholder={smtpHasPassword ? '•••••• (manter senha salva)' : 'Senha de aplicativo'}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100 dark:placeholder:text-slate-500"
+                required={!smtpHasPassword}
+              />
+            </div>
+
+            <div className="sm:col-span-4">
+              <label htmlFor="smtp-from" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                Remetente (Opcional)
+              </label>
+              <input
+                id="smtp-from"
+                type="text"
+                value={smtpFrom}
+                onChange={(e) => setSmtpFrom(e.target.value)}
+                placeholder="CrediCell <contato@sualoja.com>"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+              />
+            </div>
+
+            <div className="sm:col-span-5">
+              <label
+                htmlFor="smtp-test-recipient"
+                className="block text-sm font-medium text-slate-700 dark:text-slate-300"
               >
-                <Send className="h-4 w-4" />
-                <span>{testingSmtp ? 'Testando conexão...' : 'Testar Conexão e Enviar E-mail'}</span>
-              </button>
+                E-mail de Destino para Teste de Verificação
+              </label>
+              <input
+                id="smtp-test-recipient"
+                type="email"
+                value={smtpTestRecipient}
+                onChange={(e) => setSmtpTestRecipient(e.target.value)}
+                placeholder={adminEmail || 'contato@sualoja.com'}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+              />
             </div>
           </div>
-        ) : (
-          <form onSubmit={handleSaveSmtp} className="mt-5 space-y-4">
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
-              <div className="sm:col-span-5">
-                <label htmlFor="smtp-host" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Host SMTP
-                </label>
-                <input
-                  id="smtp-host"
-                  type="text"
-                  value={smtpHost}
-                  onChange={(e) => setSmtpHost(e.target.value)}
-                  placeholder="smtp.gmail.com"
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
-                  required
-                />
-              </div>
 
-              <div className="sm:col-span-2">
-                <label htmlFor="smtp-port" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Porta
-                </label>
-                <input
-                  id="smtp-port"
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={smtpPort}
-                  onChange={(e) => setSmtpPort(e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm tabular-nums focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
-                  required
-                />
-              </div>
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <button
+              type="submit"
+              disabled={savingSmtp}
+              className="rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
+            >
+              {savingSmtp ? 'Salvando SMTP...' : 'Salvar Credenciais SMTP'}
+            </button>
 
-              <div className="flex items-end pb-2 sm:col-span-5">
-                <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm font-medium text-slate-700 dark:text-slate-300">
-                  <input
-                    id="smtp-secure"
-                    type="checkbox"
-                    checked={smtpSecure}
-                    onChange={(e) => setSmtpSecure(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-                  />
-                  <span>Conexão segura SSL / TLS (recomendado na porta 465)</span>
-                </label>
-              </div>
-
-              <div className="sm:col-span-4">
-                <label htmlFor="smtp-user" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Usuário SMTP
-                </label>
-                <input
-                  id="smtp-user"
-                  type="text"
-                  value={smtpUser}
-                  onChange={(e) => setSmtpUser(e.target.value)}
-                  placeholder="contato@sualoja.com"
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
-                  required
-                />
-              </div>
-
-              <div className="sm:col-span-4">
-                <label htmlFor="smtp-pass" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Senha SMTP {smtpHasPassword ? '(salva)' : ''}
-                </label>
-                <input
-                  id="smtp-pass"
-                  type="password"
-                  value={smtpPassword}
-                  onChange={(e) => setSmtpPassword(e.target.value)}
-                  placeholder={smtpHasPassword ? '•••••• (manter senha salva)' : 'Senha de aplicativo'}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100 dark:placeholder:text-slate-500"
-                  required={!smtpHasPassword}
-                />
-              </div>
-
-              <div className="sm:col-span-4">
-                <label htmlFor="smtp-from" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Remetente (Opcional)
-                </label>
-                <input
-                  id="smtp-from"
-                  type="text"
-                  value={smtpFrom}
-                  onChange={(e) => setSmtpFrom(e.target.value)}
-                  placeholder="CrediCell <contato@sualoja.com>"
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
-                />
-              </div>
-
-              <div className="sm:col-span-5">
-                <label
-                  htmlFor="smtp-test-recipient"
-                  className="block text-sm font-medium text-slate-700 dark:text-slate-300"
-                >
-                  E-mail de Destino para Teste de Verificação
-                </label>
-                <input
-                  id="smtp-test-recipient"
-                  type="email"
-                  value={smtpTestRecipient}
-                  onChange={(e) => setSmtpTestRecipient(e.target.value)}
-                  placeholder={adminEmail || 'contato@sualoja.com'}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <button
-                type="submit"
-                disabled={savingSmtp}
-                className="rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
-              >
-                {savingSmtp ? 'Salvando SMTP...' : 'Salvar Credenciais SMTP'}
-              </button>
-
-              <button
-                type="button"
-                disabled={testingSmtp}
-                onClick={() => void handleTestSmtpConnection()}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <Send className="h-4 w-4" />
-                <span>{testingSmtp ? 'Testando conexão...' : 'Testar Conexão e Enviar E-mail'}</span>
-              </button>
-            </div>
-          </form>
-        )}
+            <button
+              type="button"
+              disabled={testingSmtp}
+              onClick={() => void handleTestSmtpConnection()}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Send className="h-4 w-4" />
+              <span>{testingSmtp ? 'Testando conexão...' : 'Testar Conexão e Enviar E-mail'}</span>
+            </button>
+          </div>
+        </form>
 
         {smtpFeedback && (
           <div
@@ -999,9 +868,11 @@ export function SecurityView({
 
       {/* Dedicated WhatsApp & SMS Billing Templates Section */}
       <CollectionTemplatesSection
-        storeName={nextStoreName || storeName}
+        uid={uid}
+        storeName={nextStoreName || snapshot.storeConfig.storeName}
+        initialTemplates={snapshot.storeConfig.collectionTemplates}
         onNotify={onNotify}
-        onChanged={() => void loadSecurityData()}
+        onChanged={onRefresh}
       />
 
       {/* Audit Log */}
@@ -1015,36 +886,43 @@ export function SecurityView({
               Registro de Alterações Importantes
             </h3>
             <p className="mt-0.5 text-sm font-normal text-slate-600 dark:text-slate-400">
-              Histórico automático de logins, vendas, pagamentos, alterações de cadastro e backups
+              Histórico automático de vendas, pagamentos, alterações de cadastro, templates e backups
             </p>
           </div>
         </div>
 
         <div className="mt-5 max-h-96 overflow-y-auto rounded-2xl border border-slate-200/90 dark:border-slate-800/90">
-          <table className="w-full text-left text-sm">
-            <thead className="sticky top-0 border-b border-slate-200 bg-[#F8FAFC] text-xs font-semibold text-slate-600 dark:border-slate-800 dark:bg-[#121A2B] dark:text-slate-400">
-              <tr>
-                <th className="px-4 py-3.5">Data / Hora</th>
-                <th className="px-4 py-3.5">Evento</th>
-                <th className="px-4 py-3.5">Descrição</th>
-                <th className="px-4 py-3.5">Responsável</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {logs.map((log) => (
-                <tr key={log.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-3.5 text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-400">
-                    {formatDateBR(log.created_at)} {log.created_at.slice(11, 16)}
-                  </td>
-                  <td className="px-4 py-3.5 font-mono text-xs font-semibold text-slate-800 whitespace-nowrap dark:text-slate-200">
-                    {log.action}
-                  </td>
-                  <td className="px-4 py-3.5 text-slate-700 dark:text-slate-300">{log.details}</td>
-                  <td className="px-4 py-3.5 text-slate-600 whitespace-nowrap dark:text-slate-400">{log.actor}</td>
+          {logs.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2 p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+              <Database className="h-5 w-5 text-slate-400" />
+              <span>Nenhuma movimentação registrada ainda nesta conta.</span>
+            </div>
+          ) : (
+            <table className="w-full text-left text-sm">
+              <thead className="sticky top-0 border-b border-slate-200 bg-[#F8FAFC] text-xs font-semibold text-slate-600 dark:border-slate-800 dark:bg-[#121A2B] dark:text-slate-400">
+                <tr>
+                  <th className="px-4 py-3.5">Data / Hora</th>
+                  <th className="px-4 py-3.5">Evento</th>
+                  <th className="px-4 py-3.5">Descrição</th>
+                  <th className="px-4 py-3.5">Responsável</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {logs.map((log) => (
+                  <tr key={log.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                    <td className="px-4 py-3.5 text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-400">
+                      {formatDateBR(log.created_at)} {log.created_at.slice(11, 16)}
+                    </td>
+                    <td className="px-4 py-3.5 font-mono text-xs font-semibold text-slate-800 whitespace-nowrap dark:text-slate-200">
+                      {log.action}
+                    </td>
+                    <td className="px-4 py-3.5 text-slate-700 dark:text-slate-300">{log.details}</td>
+                    <td className="px-4 py-3.5 text-slate-600 whitespace-nowrap dark:text-slate-400">{log.actor}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </section>
     </div>

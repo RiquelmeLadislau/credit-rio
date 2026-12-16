@@ -1,0 +1,377 @@
+{
+  "entities": {
+    "StoreConfig": {
+      "title": "StoreConfig",
+      "description": "Configuração única da loja autenticada, preferências de e-mail em tempo real e templates de cobrança.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "adminEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "emailRealtimeEnabled": { "type": "boolean" },
+        "emailPrefs": { "type": "object", "description": "Preferências booleanas de notificação em tempo real." },
+        "collectionTemplates": { "type": "object", "description": "Templates estruturados para WhatsApp e SMS." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "storeName",
+        "adminEmail",
+        "emailRealtimeEnabled",
+        "emailPrefs",
+        "collectionTemplates",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SmtpConfig": {
+      "title": "SmtpConfig",
+      "description": "Credenciais isoladas do servidor SMTP da loja com senha criptografada pelo servidor.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "host": { "type": "string", "maxLength": 200 },
+        "port": { "type": "integer" },
+        "secure": { "type": "boolean" },
+        "user": { "type": "string", "maxLength": 200 },
+        "from": { "type": "string", "maxLength": 200 },
+        "encryptedPassword": { "type": "string", "maxLength": 1000 },
+        "configured": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "host",
+        "port",
+        "secure",
+        "user",
+        "from",
+        "encryptedPassword",
+        "configured",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Device": {
+      "title": "Device",
+      "description": "Aparelho celular disponível no catálogo e estoque da loja.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "brand": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "storage": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "color": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "cash_price": { "type": "number" },
+        "cost_price": { "type": "number" },
+        "stock_qty": { "type": "integer" },
+        "photo_url": { "type": "string", "maxLength": 350000 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "name",
+        "brand",
+        "storage",
+        "color",
+        "cash_price",
+        "cost_price",
+        "stock_qty",
+        "created_at",
+        "updated_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Produto ou acessório no estoque da loja.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "brand": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "cash_price": { "type": "number" },
+        "cost_price": { "type": "number" },
+        "stock_qty": { "type": "integer" },
+        "min_stock": { "type": "integer" },
+        "photo_url": { "type": "string", "maxLength": 350000 },
+        "description": { "type": "string", "maxLength": 400 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "name",
+        "category",
+        "brand",
+        "cash_price",
+        "cost_price",
+        "stock_qty",
+        "min_stock",
+        "created_at",
+        "updated_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Client": {
+      "title": "Client",
+      "description": "Cadastro privado de cliente com CPF, telefone e dados de contato isolados ao dono da loja.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "full_name": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "cpf": { "type": "string", "minLength": 11, "maxLength": 11, "pattern": "^[0-9]{11}$" },
+        "phone": { "type": "string", "minLength": 8, "maxLength": 30 },
+        "email": { "type": "string", "maxLength": 200 },
+        "address": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 600 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "full_name",
+        "cpf",
+        "phone",
+        "created_at",
+        "updated_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Contract": {
+      "title": "Contract",
+      "description": "Contrato de venda no crediário vinculado a cliente e aparelho.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "contract_code": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "client_id": { "type": "integer" },
+        "device_id": { "type": "integer" },
+        "device_snapshot_name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "device_price": { "type": "number" },
+        "cost_price": { "type": "number" },
+        "down_payment": { "type": "number" },
+        "financed_principal": { "type": "number" },
+        "interest_rate": { "type": "number" },
+        "interest_method": { "type": "string", "enum": ["simple", "compound"] },
+        "rate_mode": { "type": "string", "enum": ["monthly", "total"] },
+        "interest_amount": { "type": "number" },
+        "financed_total": { "type": "number" },
+        "total_client_pays": { "type": "number" },
+        "estimated_profit": { "type": "number" },
+        "installments_count": { "type": "integer" },
+        "installment_value": { "type": "number" },
+        "first_due_date": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "payment_method": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "status": { "type": "string", "enum": ["ativo", "quitado"] },
+        "created_at": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "contract_code",
+        "client_id",
+        "device_id",
+        "device_snapshot_name",
+        "device_price",
+        "cost_price",
+        "down_payment",
+        "financed_principal",
+        "interest_rate",
+        "interest_method",
+        "rate_mode",
+        "interest_amount",
+        "financed_total",
+        "total_client_pays",
+        "estimated_profit",
+        "installments_count",
+        "installment_value",
+        "first_due_date",
+        "payment_method",
+        "status",
+        "created_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Installment": {
+      "title": "Installment",
+      "description": "Parcela de contrato de crediário com controle de saldo pago e quitação.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "contract_id": { "type": "integer" },
+        "installment_number": { "type": "integer" },
+        "amount": { "type": "number" },
+        "paid_amount": { "type": "number" },
+        "due_date": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "status": { "type": "string", "enum": ["pendente", "paga"] },
+        "paid_at": { "type": "string", "maxLength": 40 },
+        "payment_method": { "type": "string", "maxLength": 60 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "contract_id",
+        "installment_number",
+        "amount",
+        "paid_amount",
+        "due_date",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Registro imutável de pagamento recebido em parcela.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "installment_id": { "type": "integer" },
+        "contract_id": { "type": "integer" },
+        "amount_paid": { "type": "number" },
+        "payment_method": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "paid_at": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "receipt_code": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "installment_id",
+        "contract_id",
+        "amount_paid",
+        "payment_method",
+        "paid_at",
+        "receipt_code",
+        "createdAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Trilha imutável de auditoria administrativa da loja.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "entity_type": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "entity_id": { "type": "string", "maxLength": 80 },
+        "details": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "actor": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "action",
+        "entity_type",
+        "details",
+        "actor",
+        "created_at",
+        "createdAt"
+      ]
+    },
+    "EmailLog": {
+      "title": "EmailLog",
+      "description": "Registro imutável de envios de notificação por e-mail.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "recipient": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "event_type": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "status": { "type": "string", "enum": ["enviado", "pendente_smtp", "erro"] },
+        "preview_text": { "type": "string", "maxLength": 500 },
+        "error_message": { "type": "string", "maxLength": 300 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "recipient",
+        "subject",
+        "event_type",
+        "status",
+        "preview_text",
+        "created_at",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/stores/{storeUid}": {
+      "schema": { "$ref": "#/entities/StoreConfig" },
+      "description": "Documento raiz da loja indexado pelo UID verificado do proprietário."
+    },
+    "/stores/{storeUid}/private/smtp": {
+      "schema": { "$ref": "#/entities/SmtpConfig" },
+      "description": "Configuração privada de SMTP da loja com senha criptografada."
+    },
+    "/stores/{storeUid}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/Device" },
+      "description": "Catálogo de aparelhos celulares da loja."
+    },
+    "/stores/{storeUid}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Catálogo de produtos e acessórios da loja."
+    },
+    "/stores/{storeUid}/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "Cadastro privado de clientes da loja."
+    },
+    "/stores/{storeUid}/contracts/{contractId}": {
+      "schema": { "$ref": "#/entities/Contract" },
+      "description": "Contratos de crediário gerados pela loja."
+    },
+    "/stores/{storeUid}/installments/{installmentId}": {
+      "schema": { "$ref": "#/entities/Installment" },
+      "description": "Parcelas vinculadas aos contratos da loja."
+    },
+    "/stores/{storeUid}/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Histórico imutável de pagamentos recebidos."
+    },
+    "/stores/{storeUid}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Logs imutáveis de auditoria da loja."
+    },
+    "/stores/{storeUid}/emailLogs/{emailLogId}": {
+      "schema": { "$ref": "#/entities/EmailLog" },
+      "description": "Histórico imutável de disparos de e-mail da loja."
+    }
+  }
+}

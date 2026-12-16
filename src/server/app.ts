@@ -55,17 +55,24 @@ import {
   listRecentEmailLogs,
   notifyStoreEventRealtime,
   sendEmailNow,
+  sendStatelessEmailNow,
   testSmtpConnectionAndSend,
+  testStatelessSmtpConnection,
+  type StatelessSmtpCredentials,
 } from './mailer.js';
 import {
   buildReportData,
   buildSelectedClientsReportData,
   generateReceiptPdf,
+  generateReceiptPdfFromPayload,
   generateReportExcel,
   generateReportPdf,
+  type ReceiptPdfInput,
+  type ReportDataPayload,
   type ReportType,
 } from './reports.js';
 import { encryptSecret } from './secrets.js';
+import { requireFirebaseAuth } from './firebaseAuth.js';
 
 function isSafeImageSrc(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -124,6 +131,140 @@ export function createApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
+
+  // ---------------- STATELESS FIREBASE-AUTHENTICATED ROUTES ----------------
+  app.post('/api/reports/export', requireFirebaseAuth, async (req, res) => {
+    const { format, filenameBase, report } = (req.body ?? {}) as {
+      format?: string;
+      filenameBase?: string;
+      report?: ReportDataPayload;
+    };
+
+    if (
+      !report ||
+      typeof report.title !== 'string' ||
+      !Array.isArray(report.columns) ||
+      !Array.isArray(report.rows)
+    ) {
+      res.status(400).json({ error: 'Dados do relatório inválidos para exportação.' });
+      return;
+    }
+
+    const safeReport: ReportDataPayload = {
+      title: report.title.slice(0, 180),
+      subtitle: String(report.subtitle ?? '').slice(0, 260),
+      columns: report.columns.slice(0, 20).map((c) => String(c ?? '')),
+      rows: report.rows.slice(0, 5000).map((r) => (Array.isArray(r) ? r.slice(0, 20) : [])),
+      summary: Array.isArray(report.summary)
+        ? report.summary.slice(0, 20).map((s) => ({
+            label: String(s?.label ?? ''),
+            value: String(s?.value ?? ''),
+          }))
+        : [],
+    };
+    const safeName = String(filenameBase ?? 'relatorio').replace(/[^a-zA-Z0-9_-]/g, '') || 'relatorio';
+
+    try {
+      if (String(format ?? 'pdf').toLowerCase() === 'xlsx') {
+        const buf = await generateReportExcel(safeReport);
+        res.setHeader(
+          'Content-Type',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        );
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}.xlsx"`);
+        res.send(buf);
+        return;
+      }
+      const pdfBuf = await generateReportPdf(safeReport);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}.pdf"`);
+      res.send(pdfBuf);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/reports/receipt.pdf', requireFirebaseAuth, async (req, res) => {
+    const { storeName, payment } = (req.body ?? {}) as {
+      storeName?: string;
+      payment?: ReceiptPdfInput;
+    };
+
+    if (!payment || typeof payment.receipt_code !== 'string' || !payment.receipt_code.trim()) {
+      res.status(400).json({ error: 'Dados do recibo inválidos.' });
+      return;
+    }
+
+    const safeCode = payment.receipt_code.replace(/[^a-zA-Z0-9_-]/g, '') || 'recibo';
+    try {
+      const pdfBuf = await generateReceiptPdfFromPayload(
+        typeof storeName === 'string' ? storeName : 'CrediCell Celulares',
+        payment,
+      );
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="recibo-${safeCode}.pdf"`);
+      res.send(pdfBuf);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/security/smtp/seal', requireFirebaseAuth, (req, res) => {
+    const { password } = (req.body ?? {}) as { password?: string };
+    if (typeof password !== 'string' || !password.trim()) {
+      res.status(400).json({ error: 'Informe a senha SMTP para criptografar.' });
+      return;
+    }
+    res.json({ encryptedPassword: encryptSecret(password.trim()) });
+  });
+
+  app.post('/api/security/smtp/test-stateless', requireFirebaseAuth, async (req, res) => {
+    const { storeName, adminEmail, to, smtp } = (req.body ?? {}) as {
+      storeName?: string;
+      adminEmail?: string;
+      to?: string;
+      smtp?: StatelessSmtpCredentials;
+    };
+
+    const result = await testStatelessSmtpConnection({
+      storeName: typeof storeName === 'string' ? storeName : 'CrediCell Celulares',
+      adminEmail: typeof adminEmail === 'string' ? adminEmail : undefined,
+      to: typeof to === 'string' ? to : undefined,
+      smtp: smtp ?? {},
+    });
+
+    res.json(result);
+  });
+
+  app.post('/api/email/dispatch', requireFirebaseAuth, async (req, res) => {
+    const { storeName, smtp, message } = (req.body ?? {}) as {
+      storeName?: string;
+      smtp?: StatelessSmtpCredentials;
+      message?: {
+        to?: string;
+        subject?: string;
+        text?: string;
+        html?: string;
+        eventType?: string;
+      };
+    };
+
+    if (!message || typeof message.to !== 'string' || typeof message.subject !== 'string') {
+      res.status(400).json({ error: 'Parâmetros de envio inválidos.' });
+      return;
+    }
+
+    const log = await sendStatelessEmailNow({
+      storeName: typeof storeName === 'string' ? storeName : 'CrediCell Celulares',
+      smtp: smtp ?? {},
+      to: message.to,
+      subject: message.subject,
+      text: String(message.text ?? ''),
+      html: String(message.html ?? ''),
+      eventType: (message.eventType ?? 'info') as Parameters<typeof sendStatelessEmailNow>[0]['eventType'],
+    });
+    res.json({ ok: log.status === 'enviado', log });
+  });
 
   app.use('/api', async (req, _res, next) => {
     try {

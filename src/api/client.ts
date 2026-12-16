@@ -1,3 +1,5 @@
+import { auth } from '../firebase';
+
 let memoryToken: string | null = null;
 
 export function setAuthToken(token: string | null): void {
@@ -5,6 +7,17 @@ export function setAuthToken(token: string | null): void {
 }
 
 export function getAuthToken(): string | null {
+  return memoryToken;
+}
+
+async function resolveBearerToken(): Promise<string | null> {
+  if (auth.currentUser) {
+    try {
+      return await auth.currentUser.getIdToken();
+    } catch {
+      return memoryToken;
+    }
+  }
   return memoryToken;
 }
 
@@ -16,8 +29,9 @@ export async function apiRequest<T>(url: string, options: RequestInit = {}): Pro
   if (!headers.has('X-Requested-With')) {
     headers.set('X-Requested-With', 'CrediCell-SPA');
   }
-  if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
+  const token = await resolveBearerToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
 
   const res = await fetch(url, { ...options, headers, credentials: 'include' });
@@ -52,8 +66,9 @@ export async function downloadProtectedFile(
   if (!headers.has('X-Requested-With')) {
     headers.set('X-Requested-With', 'CrediCell-SPA');
   }
-  if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
+  const token = await resolveBearerToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
   const res = await fetch(url, { ...options, headers, credentials: 'include' });
   if (!res.ok) {

@@ -1,12 +1,22 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import { Calculator, Edit3, Plus, Search, Smartphone, Trash2, Upload, X } from 'lucide-react';
-import { apiRequest } from '../api/client';
-import type { Device } from '../shared/types';
+import {
+  deleteDeviceInStore,
+  saveDeviceInStore,
+  type SmtpConfigDoc,
+  type StoreConfigDoc,
+} from '../services/firestoreStore';
+import type { Contract, Device } from '../shared/types';
 import { formatBRL } from '../shared/validators';
+import { compressImageFileToDataUrl } from '../utils/imageUpload';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface CatalogViewProps {
+  uid: string;
+  storeConfig: StoreConfigDoc;
+  smtpConfig: SmtpConfigDoc;
   devices: Device[];
+  contracts: Contract[];
   onRefresh: () => Promise<void>;
   onSimulateDevice: (device: Device) => void;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
@@ -19,7 +29,16 @@ const PRESET_PHOTOS = [
   { label: 'Moto G54', url: '/src/assets/images/phone_moto_g54_1795630245288.jpg' },
 ];
 
-export function CatalogView({ devices, onRefresh, onSimulateDevice, onNotify }: CatalogViewProps) {
+export function CatalogView({
+  uid,
+  storeConfig,
+  smtpConfig,
+  devices,
+  contracts,
+  onRefresh,
+  onSimulateDevice,
+  onNotify,
+}: CatalogViewProps) {
   const [search, setSearch] = useState('');
   const [stockFilter, setStockFilter] = useState<'todos' | 'disponivel' | 'esgotado'>('todos');
   const [modalOpen, setModalOpen] = useState(false);
@@ -78,21 +97,16 @@ export function CatalogView({ devices, onRefresh, onSimulateDevice, onNotify }: 
     setModalOpen(true);
   }
 
-  function handleFileUpload(e: ChangeEvent<HTMLInputElement>) {
+  async function handleFileUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 1_800_000) {
-      setFormError('A foto deve ter no máximo 1,8 MB.');
-      return;
+    try {
+      const compressed = await compressImageFileToDataUrl(file);
+      setPhotoUrl(compressed);
+      setFormError('');
+    } catch (err) {
+      setFormError((err as Error).message);
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPhotoUrl(reader.result);
-        setFormError('');
-      }
-    };
-    reader.readAsDataURL(file);
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -112,19 +126,20 @@ export function CatalogView({ devices, onRefresh, onSimulateDevice, onNotify }: 
         photo_url: photoUrl || null,
       };
 
-      if (editing) {
-        await apiRequest(`/api/devices/${editing.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        });
-        onNotify(`Aparelho "${payload.name}" atualizado com sucesso.`);
-      } else {
-        await apiRequest('/api/devices', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-        onNotify(`Aparelho "${payload.name}" cadastrado no catálogo.`);
-      }
+      await saveDeviceInStore({
+        uid,
+        storeConfig,
+        smtpConfig,
+        existingDevices: devices,
+        editingDevice: editing,
+        input: payload,
+      });
+
+      onNotify(
+        editing
+          ? `Aparelho "${payload.name}" atualizado com sucesso.`
+          : `Aparelho "${payload.name}" cadastrado no catálogo.`,
+      );
       setModalOpen(false);
       await onRefresh();
     } catch (err) {
@@ -138,7 +153,7 @@ export function CatalogView({ devices, onRefresh, onSimulateDevice, onNotify }: 
     if (!deleteTarget) return;
     setSaving(true);
     try {
-      await apiRequest(`/api/devices/${deleteTarget.id}`, { method: 'DELETE' });
+      await deleteDeviceInStore({ uid, device: deleteTarget, contracts });
       onNotify(`Aparelho "${deleteTarget.name}" excluído.`);
       setDeleteTarget(null);
       await onRefresh();

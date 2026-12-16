@@ -9,14 +9,16 @@ import {
   Save,
   Smartphone,
 } from 'lucide-react';
-import { apiRequest } from '../api/client';
+import {
+  resetCollectionTemplatesInStore,
+  saveCollectionTemplatesInStore,
+} from '../services/firestoreStore';
 import {
   buildSmsBillingUrl,
   buildWhatsAppBillingUrl,
   COLLECTION_SCENARIOS,
   COLLECTION_TEMPLATE_VARIABLES,
   countSmsSegments,
-  createDefaultCollectionTemplates,
   MAX_SMS_TEMPLATE_LENGTH,
   MAX_WHATSAPP_TEMPLATE_LENGTH,
   renderCollectionMessage,
@@ -28,20 +30,22 @@ import type {
 } from '../shared/types';
 
 interface CollectionTemplatesSectionProps {
+  uid: string;
   storeName: string;
+  initialTemplates: CollectionTemplatesSettings;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
-  onChanged?: () => void;
+  onChanged?: () => Promise<void> | void;
 }
 
 export function CollectionTemplatesSection({
+  uid,
   storeName,
+  initialTemplates,
   onNotify,
   onChanged,
 }: CollectionTemplatesSectionProps) {
-  const [settings, setSettings] = useState<CollectionTemplatesSettings>(() =>
-    createDefaultCollectionTemplates(storeName),
-  );
-  const [loading, setLoading] = useState(true);
+  const [settings, setSettings] = useState<CollectionTemplatesSettings>(initialTemplates);
+  const loading = false;
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
 
@@ -53,29 +57,8 @@ export function CollectionTemplatesSection({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    let active = true;
-    async function load() {
-      try {
-        const res = await apiRequest<{
-          storeName: string;
-          templates: CollectionTemplatesSettings;
-        }>('/api/security/collection-templates');
-        if (active) {
-          setSettings(res.templates);
-        }
-      } catch (err) {
-        if (active) {
-          onNotify((err as Error).message, 'error');
-        }
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-    void load();
-    return () => {
-      active = false;
-    };
-  }, [onNotify]);
+    setSettings(initialTemplates);
+  }, [initialTemplates]);
 
   const currentTemplate = settings[channel][scenario];
   const maxChars = channel === 'whatsapp' ? MAX_WHATSAPP_TEMPLATE_LENGTH : MAX_SMS_TEMPLATE_LENGTH;
@@ -142,16 +125,14 @@ export function CollectionTemplatesSection({
     e.preventDefault();
     setSaving(true);
     try {
-      const res = await apiRequest<{
-        ok: boolean;
-        templates: CollectionTemplatesSettings;
-      }>('/api/security/collection-templates', {
-        method: 'PUT',
-        body: JSON.stringify(settings),
+      const saved = await saveCollectionTemplatesInStore({
+        uid,
+        storeName,
+        payload: settings,
       });
-      setSettings(res.templates);
+      setSettings(saved);
       onNotify('Templates de cobrança para WhatsApp e SMS salvos com sucesso.');
-      onChanged?.();
+      await onChanged?.();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -162,15 +143,10 @@ export function CollectionTemplatesSection({
   async function handleRestoreDefaults() {
     setResetting(true);
     try {
-      const res = await apiRequest<{
-        ok: boolean;
-        templates: CollectionTemplatesSettings;
-      }>('/api/security/collection-templates/reset', {
-        method: 'POST',
-      });
-      setSettings(res.templates);
+      const defaults = await resetCollectionTemplatesInStore({ uid, storeName });
+      setSettings(defaults);
       onNotify('Templates padrão de WhatsApp e SMS restaurados.');
-      onChanged?.();
+      await onChanged?.();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {

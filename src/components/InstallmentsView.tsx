@@ -14,16 +14,17 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { apiRequest, downloadProtectedFile } from '../api/client';
+import { downloadProtectedFile } from '../api/client';
+import { payInstallmentInStore, type StoreSnapshot } from '../services/firestoreStore';
 import {
   buildSmsBillingUrl,
   buildWhatsAppBillingUrl,
   COLLECTION_SCENARIOS,
   computeDaysOverdue,
-  createDefaultCollectionTemplates,
   inferCollectionScenario,
   renderCollectionMessage,
 } from '../shared/collectionTemplates';
+import type { ReceiptPdfPayload } from '../shared/reportBuilder';
 import {
   PAYMENT_METHODS,
   type CollectionChannel,
@@ -33,11 +34,10 @@ import {
   type PaymentHistoryItem,
 } from '../shared/types';
 import { formatBRL, formatCpf, formatDateBR, getTodayIsoDate } from '../shared/validators';
-import { ConfirmDialog } from './ConfirmDialog';
 
 interface InstallmentsViewProps {
-  installments: Installment[];
-  storeName?: string;
+  uid: string;
+  snapshot: StoreSnapshot;
   initialSearch?: string;
   onRefresh: () => Promise<void>;
   onGoToSimulator: () => void;
@@ -45,13 +45,17 @@ interface InstallmentsViewProps {
 }
 
 export function InstallmentsView({
-  installments,
-  storeName = 'CrediCell Celulares',
+  uid,
+  snapshot,
   initialSearch = '',
   onRefresh,
   onGoToSimulator,
   onNotify,
 }: InstallmentsViewProps) {
+  const installments = snapshot.installments;
+  const effectiveStoreName = snapshot.storeConfig.storeName || 'CrediCell Celulares';
+  const collectionTemplates = snapshot.storeConfig.collectionTemplates;
+
   const [search, setSearch] = useState(initialSearch);
   const [statusFilter, setStatusFilter] = useState<'todas' | 'pendente' | 'vencida' | 'paga'>('todas');
   const [payTarget, setPayTarget] = useState<Installment | null>(null);
@@ -62,16 +66,8 @@ export function InstallmentsView({
   const [payError, setPayError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  const [confirmRepayOpen, setConfirmRepayOpen] = useState(false);
-  const [receiptTarget, setReceiptTarget] = useState<{
-    installment: Installment;
-    payments: PaymentHistoryItem[];
-  } | null>(null);
+  const [receiptInstallmentId, setReceiptInstallmentId] = useState<number | null>(null);
 
-  const [collectionTemplates, setCollectionTemplates] = useState<CollectionTemplatesSettings>(() =>
-    createDefaultCollectionTemplates(storeName),
-  );
-  const [effectiveStoreName, setEffectiveStoreName] = useState(storeName);
   const [collectTarget, setCollectTarget] = useState<Installment | null>(null);
   const [collectChannel, setCollectChannel] = useState<CollectionChannel>('whatsapp');
   const [collectScenario, setCollectScenario] = useState<CollectionScenarioKey>('upcoming');
@@ -79,26 +75,18 @@ export function InstallmentsView({
   const [copiedCollectMsg, setCopiedCollectMsg] = useState(false);
 
   useEffect(() => {
-    let active = true;
-    async function loadTemplates() {
-      try {
-        const res = await apiRequest<{
-          storeName: string;
-          templates: CollectionTemplatesSettings;
-        }>('/api/security/collection-templates');
-        if (active) {
-          setCollectionTemplates(res.templates);
-          setEffectiveStoreName(res.storeName || storeName);
-        }
-      } catch {
-        // Fallback safely to defaults if unconfigured
-      }
+    if (initialSearch) {
+      setSearch(initialSearch);
     }
-    void loadTemplates();
-    return () => {
-      active = false;
-    };
-  }, [storeName]);
+  }, [initialSearch]);
+
+  const receiptTarget = useMemo(() => {
+    if (receiptInstallmentId === null) return null;
+    const inst = snapshot.installments.find((i) => i.id === receiptInstallmentId);
+    if (!inst) return null;
+    const payments = snapshot.payments.filter((p) => p.installment_id === inst.id);
+    return { installment: inst, payments };
+  }, [receiptInstallmentId, snapshot.installments, snapshot.payments]);
 
   const summary = useMemo(() => {
     let overdueCount = 0;
@@ -150,37 +138,36 @@ export function InstallmentsView({
     setPayError('');
   }
 
-  async function submitPayment(forceRepay = false) {
+  async function submitPayment() {
     if (!payTarget) return;
     setPayError('');
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ receipt_code: string; status: string }>(
-        `/api/installments/${payTarget.id}/pay`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            amount_paid: Number(payAmount),
-            payment_method: payMethod,
-            paid_at: payDate,
-            notes: payNotes.trim(),
-            force_repay: forceRepay,
-          }),
-        },
+      const contractInstallments = snapshot.installments.filter(
+        (i) => i.contract_id === payTarget.contract_id,
       );
-      setConfirmRepayOpen(false);
-      const closedTarget = payTarget;
+      const clientRecord = snapshot.rawClients.find((c) => c.id === payTarget.client_id);
+      const res = await payInstallmentInStore({
+        uid,
+        storeConfig: snapshot.storeConfig,
+        smtpConfig: snapshot.smtpConfig,
+        installment: payTarget,
+        contractInstallments,
+        clientEmail: clientRecord?.email,
+        input: {
+          amount_paid: Number(payAmount),
+          payment_method: payMethod,
+          paid_at: payDate,
+          notes: payNotes.trim(),
+        },
+      });
+      const paidInstId = payTarget.id;
       setPayTarget(null);
       onNotify(`Pagamento registrado (${res.receipt_code}).`);
       await onRefresh();
-      await openReceiptModal(closedTarget);
+      setReceiptInstallmentId(paidInstId);
     } catch (err) {
-      const e = err as Error & { payload?: Record<string, unknown> };
-      if (e.payload?.requires_confirmation) {
-        setConfirmRepayOpen(true);
-      } else {
-        setPayError(e.message);
-      }
+      setPayError((err as Error).message);
     } finally {
       setSubmitting(false);
     }
@@ -189,26 +176,41 @@ export function InstallmentsView({
   function handlePayFormSubmit(e: FormEvent) {
     e.preventDefault();
     if (!payTarget) return;
-    const eff = payTarget.effective_status ?? payTarget.status;
-    if (eff === 'paga') {
-      setConfirmRepayOpen(true);
-      return;
-    }
-    void submitPayment(false);
+    void submitPayment();
   }
 
-  async function openReceiptModal(inst: Installment) {
-    try {
-      const payments = await apiRequest<PaymentHistoryItem[]>(`/api/installments/${inst.id}/payments`);
-      setReceiptTarget({ installment: inst, payments });
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-    }
+  function openReceiptModal(inst: Installment) {
+    setReceiptInstallmentId(inst.id);
   }
 
-  async function handleDownloadReceiptPdf(receiptCode: string) {
+  async function handleDownloadReceiptPdf(inst: Installment, payment: PaymentHistoryItem) {
     try {
-      await downloadProtectedFile(`/api/payments/${receiptCode}/receipt.pdf`, `recibo-${receiptCode}.pdf`);
+      const payload: ReceiptPdfPayload = {
+        receipt_code: payment.receipt_code,
+        amount_paid: payment.amount_paid,
+        payment_method: payment.payment_method,
+        paid_at: payment.paid_at,
+        notes: payment.notes ?? null,
+        installment_number: inst.installment_number,
+        installment_amount: inst.amount,
+        total_installment_paid: inst.paid_amount,
+        due_date: inst.due_date,
+        contract_code: inst.contract_code ?? payment.contract_code ?? '',
+        installments_count: inst.installments_count ?? 1,
+        device_snapshot_name: inst.device_snapshot_name ?? payment.device_snapshot_name ?? '',
+        client_name: inst.client_name ?? payment.client_name ?? 'Cliente',
+        client_cpf: inst.client_cpf ?? payment.client_cpf ?? '',
+        client_phone: inst.client_phone ?? '',
+      };
+
+      await downloadProtectedFile(
+        '/api/reports/receipt.pdf',
+        `recibo-${payment.receipt_code}.pdf`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ storeName: effectiveStoreName, payment: payload }),
+        },
+      );
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -481,19 +483,17 @@ export function InstallmentsView({
                       </td>
                       <td className="px-5 py-4">
                         <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openPaymentModal(inst)}
-                            aria-label={`Registrar pagamento parcela ${inst.installment_number} de ${inst.client_name}`}
-                            className={`inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                              eff === 'paga'
-                                ? 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-300 dark:hover:bg-slate-800'
-                                : 'bg-teal-700 text-white hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500'
-                            }`}
-                          >
-                            <DollarSign className="h-3.5 w-3.5" />
-                            <span>{eff === 'paga' ? 'Novo Lanç.' : 'Receber'}</span>
-                          </button>
+                          {eff !== 'paga' && (
+                            <button
+                              type="button"
+                              onClick={() => openPaymentModal(inst)}
+                              aria-label={`Registrar pagamento parcela ${inst.installment_number} de ${inst.client_name}`}
+                              className="inline-flex items-center gap-1 rounded-xl bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-teal-800 whitespace-nowrap dark:bg-teal-600 dark:hover:bg-teal-500"
+                            >
+                              <DollarSign className="h-3.5 w-3.5" />
+                              <span>Receber</span>
+                            </button>
+                          )}
 
                           {eff !== 'paga' &&
                             (collectionTemplates.whatsappEnabled || collectionTemplates.smsEnabled) && (
@@ -511,7 +511,7 @@ export function InstallmentsView({
                           {inst.paid_amount > 0 && (
                             <button
                               type="button"
-                              onClick={() => void openReceiptModal(inst)}
+                              onClick={() => openReceiptModal(inst)}
                               aria-label={`Emitir recibo parcela ${inst.installment_number} de ${inst.client_name}`}
                               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-300 dark:hover:bg-slate-800"
                             >
@@ -685,18 +685,6 @@ export function InstallmentsView({
         </div>
       )}
 
-      {/* Confirmation dialog when attempting to re-register an already paid installment */}
-      <ConfirmDialog
-        open={confirmRepayOpen}
-        tone="warning"
-        title="Parcela já está quitada"
-        description="Esta parcela já consta como PAGA no sistema. Deseja realmente registrar um novo pagamento adicional sobre ela?"
-        confirmLabel="Sim, Registrar Mesmo Assim"
-        loading={submitting}
-        onConfirm={() => void submitPayment(true)}
-        onCancel={() => setConfirmRepayOpen(false)}
-      />
-
       {/* Receipt Modal */}
       {receiptTarget && (
         <div
@@ -720,7 +708,7 @@ export function InstallmentsView({
               </div>
               <button
                 type="button"
-                onClick={() => setReceiptTarget(null)}
+                onClick={() => setReceiptInstallmentId(null)}
                 aria-label="Fechar recibo"
                 className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-slate-200"
               >
@@ -749,7 +737,7 @@ export function InstallmentsView({
                     </div>
                     <button
                       type="button"
-                      onClick={() => void handleDownloadReceiptPdf(p.receipt_code)}
+                      onClick={() => void handleDownloadReceiptPdf(receiptTarget.installment, p)}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-[#090D16] px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap dark:bg-slate-800 dark:hover:bg-slate-700"
                     >
                       <Printer className="h-3.5 w-3.5" />
