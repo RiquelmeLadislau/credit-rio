@@ -254,3 +254,26 @@ export interface EmailAccountSettingsResponse {
   };
   recentEmails: EmailLogItem[];
 }
+
+export type CollectionChannel = 'whatsapp' | 'sms';
+export type CollectionScenarioKey = 'upcoming' | 'dueToday' | 'overdue' | 'renegotiation';
+
+export interface CollectionChannelTemplates {
+  upcoming: string;
+  dueToday: string;
+  overdue: string;
+  renegotiation: string;
+}
+
+export interface CollectionTemplatesSettings {
+  whatsappEnabled: boolean;
+  smsEnabled: boolean;
+  countryCode: string;
+  daysBeforeDue: number;
+  pixKey: string;
+  signature: string;
+  includeDeviceDetails: boolean;
+  whatsapp: CollectionChannelTemplates;
+  sms: CollectionChannelTemplates;
+}
+

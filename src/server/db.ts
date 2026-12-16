@@ -193,6 +193,7 @@ function initializeSchema(db: DbLike): void {
       smtp_user TEXT,
       smtp_pass_enc TEXT,
       smtp_from TEXT,
+      collection_templates_json TEXT,
       store_name TEXT NOT NULL DEFAULT 'CrediCell Celulares',
       updated_at TEXT NOT NULL
     );
@@ -331,6 +332,7 @@ function initializeSchema(db: DbLike): void {
     ['smtp_user', 'TEXT'],
     ['smtp_pass_enc', 'TEXT'],
     ['smtp_from', 'TEXT'],
+    ['collection_templates_json', 'TEXT'],
   ];
   for (const [colName, colDef] of missingAdminCols) {
     if (!existingAdminCols.has(colName)) {

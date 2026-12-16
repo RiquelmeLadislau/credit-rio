@@ -529,4 +529,111 @@ describe('Casos de Uso Completos da Operação CrediCell', () => {
     assert.ok(logs.data.some((l) => l.action === 'PAGAMENTO_PARCELA'));
     assert.ok(logs.data.some((l) => l.action === 'BACKUP_BANCO'));
   });
+
+  test('8. Templates avançados de cobrança (WhatsApp e SMS) em Configurações (/api/security/collection-templates)', async () => {
+    const unauth = await requestJson('/api/security/collection-templates', { authToken: '' });
+    assert.equal(unauth.status, 401);
+
+    const initial = await requestJson<{
+      storeName: string;
+      templates: {
+        whatsappEnabled: boolean;
+        smsEnabled: boolean;
+        countryCode: string;
+        daysBeforeDue: number;
+        pixKey: string;
+        whatsapp: { overdue: string };
+        sms: { upcoming: string };
+      };
+    }>('/api/security/collection-templates');
+    assert.equal(initial.status, 200);
+    assert.equal(initial.data.templates.whatsappEnabled, true);
+    assert.equal(initial.data.templates.smsEnabled, true);
+    assert.equal(initial.data.templates.countryCode, '55');
+    assert.ok(initial.data.templates.whatsapp.overdue.includes('{{cliente}}'));
+
+    // Rejeita DDI inválido ou template em branco
+    const badUpdate = await requestJson('/api/security/collection-templates', {
+      method: 'PUT',
+      body: {
+        ...initial.data.templates,
+        countryCode: 'xyz',
+      },
+    });
+    assert.equal(badUpdate.status, 400);
+
+    const emptyTemplate = await requestJson('/api/security/collection-templates', {
+      method: 'PUT',
+      body: {
+        ...initial.data.templates,
+        sms: { ...initial.data.templates.sms, upcoming: '   ' },
+      },
+    });
+    assert.equal(emptyTemplate.status, 400);
+
+    // Salva templates customizados, chave PIX e assinatura
+    const updatedPayload = {
+      ...initial.data.templates,
+      countryCode: '+55',
+      daysBeforeDue: 5,
+      pixKey: 'pix@credicelltestes.com.br',
+      signature: 'Atendimento CrediCell',
+      includeDeviceDetails: false,
+      whatsapp: {
+        ...initial.data.templates.whatsapp,
+        overdue: 'Oi {{cliente}}, sua parcela {{parcela}} de {{valor}} venceu ({{dias_atraso}}). PIX: {{pix}}',
+      },
+      sms: {
+        ...initial.data.templates.sms,
+        upcoming: '{{loja}}: Lembrete parcela {{parcela}} {{valor}} vence {{vencimento}}.',
+      },
+    };
+
+    const saved = await requestJson<{
+      ok: boolean;
+      templates: {
+        countryCode: string;
+        daysBeforeDue: number;
+        pixKey: string;
+        includeDeviceDetails: boolean;
+        whatsapp: { overdue: string };
+        sms: { upcoming: string };
+      };
+    }>('/api/security/collection-templates', {
+      method: 'PUT',
+      body: updatedPayload,
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.data.ok, true);
+    assert.equal(saved.data.templates.countryCode, '55');
+    assert.equal(saved.data.templates.daysBeforeDue, 5);
+    assert.equal(saved.data.templates.pixKey, 'pix@credicelltestes.com.br');
+    assert.equal(saved.data.templates.includeDeviceDetails, false);
+
+    // Confirma persistência em nova leitura
+    const reloaded = await requestJson<{
+      templates: {
+        pixKey: string;
+        whatsapp: { overdue: string };
+      };
+    }>('/api/security/collection-templates');
+    assert.equal(reloaded.status, 200);
+    assert.equal(reloaded.data.templates.pixKey, 'pix@credicelltestes.com.br');
+    assert.ok(reloaded.data.templates.whatsapp.overdue.includes('{{dias_atraso}}'));
+
+    // Restaura padrões e valida auditoria
+    const resetRes = await requestJson<{
+      ok: boolean;
+      templates: { pixKey: string; daysBeforeDue: number };
+    }>('/api/security/collection-templates/reset', { method: 'POST' });
+    assert.equal(resetRes.status, 200);
+    assert.equal(resetRes.data.ok, true);
+    assert.equal(resetRes.data.templates.pixKey, '');
+    assert.equal(resetRes.data.templates.daysBeforeDue, 3);
+
+    const logs = await requestJson<Array<{ action: string }>>('/api/audit-logs');
+    assert.equal(logs.status, 200);
+    assert.ok(logs.data.some((l) => l.action === 'ATUALIZACAO_TEMPLATES_COBRANCA'));
+    assert.ok(logs.data.some((l) => l.action === 'RESTAURACAO_TEMPLATES_COBRANCA'));
+  });
 });

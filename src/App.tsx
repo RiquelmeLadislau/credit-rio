@@ -449,6 +449,7 @@ export default function App() {
               {activeTab === 'installments' && (
                 <InstallmentsView
                   installments={installments}
+                  storeName={authStatus.storeName}
                   initialSearch={installmentsSearch}
                   onRefresh={loadAllData}
                   onGoToSimulator={() => setActiveTab('simulator')}

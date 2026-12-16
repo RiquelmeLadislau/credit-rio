@@ -21,6 +21,7 @@ import type {
   EmailRealtimePreferences,
 } from '../shared/types';
 import { formatDateBR } from '../shared/validators';
+import { CollectionTemplatesSection } from './CollectionTemplatesSection';
 
 interface BackupFile {
   name: string;
@@ -988,6 +989,13 @@ export function SecurityView({
           </div>
         )}
       </section>
+
+      {/* Dedicated WhatsApp & SMS Billing Templates Section */}
+      <CollectionTemplatesSection
+        storeName={nextStoreName || storeName}
+        onNotify={onNotify}
+        onChanged={() => void loadSecurityData()}
+      />
 
       {/* Audit Log */}
       <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800/90 dark:bg-[#0E1525]">

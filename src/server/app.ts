@@ -4,6 +4,11 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { buildDailySeries, buildMonthlySeries } from '../shared/chartSeries.js';
 import {
+  createDefaultCollectionTemplates,
+  parseCollectionTemplates,
+  validateCollectionTemplatesPayload,
+} from '../shared/collectionTemplates.js';
+import {
   buildEventEmailContent,
   isValidEmail,
   normalizeEmail,
@@ -620,6 +625,104 @@ export function createApiApp(): express.Express {
     }
 
     res.json(result);
+  });
+
+  app.get('/api/security/collection-templates', requireAuth, (_req, res) => {
+    const db = getDb();
+    const status = getAuthStatus();
+    const row = db
+      .prepare('SELECT store_name, collection_templates_json FROM admin_config WHERE id = 1')
+      .get() as { store_name: string; collection_templates_json: string | null } | undefined;
+
+    const storeName = row?.store_name?.trim() || status.storeName;
+    const templates = parseCollectionTemplates(row?.collection_templates_json, storeName);
+    res.json({ storeName, templates });
+  });
+
+  app.put('/api/security/collection-templates', requireAuth, (req, res) => {
+    const db = getDb();
+    const status = getAuthStatus();
+    const existing = db
+      .prepare('SELECT id, store_name FROM admin_config WHERE id = 1')
+      .get() as { id: number; store_name: string } | undefined;
+
+    if (!existing && !status.envManaged) {
+      res.status(400).json({ error: 'Configure o cadastro da loja antes de salvar os templates.' });
+      return;
+    }
+
+    const storeName = existing?.store_name?.trim() || status.storeName;
+    let validated;
+    try {
+      validated = validateCollectionTemplatesPayload(req.body, storeName);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+
+    const serialized = JSON.stringify(validated);
+    const now = new Date().toISOString();
+
+    if (existing) {
+      db.prepare('UPDATE admin_config SET collection_templates_json = ?, updated_at = ? WHERE id = 1').run(
+        serialized,
+        now,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO admin_config (id, password_hash, collection_templates_json, store_name, updated_at)
+         VALUES (1, '', ?, ?, ?)`,
+      ).run(serialized, storeName, now);
+    }
+
+    logAudit(
+      db,
+      'ATUALIZACAO_TEMPLATES_COBRANCA',
+      'seguranca',
+      1,
+      `Templates de cobrança WhatsApp (${validated.whatsappEnabled ? 'ativo' : 'inativo'}) e SMS (${validated.smsEnabled ? 'ativo' : 'inativo'}) atualizados.`,
+    );
+
+    res.json({ ok: true, storeName, templates: validated });
+  });
+
+  app.post('/api/security/collection-templates/reset', requireAuth, (_req, res) => {
+    const db = getDb();
+    const status = getAuthStatus();
+    const existing = db
+      .prepare('SELECT id, store_name FROM admin_config WHERE id = 1')
+      .get() as { id: number; store_name: string } | undefined;
+
+    if (!existing && !status.envManaged) {
+      res.status(400).json({ error: 'Configure o cadastro da loja antes de restaurar os templates.' });
+      return;
+    }
+
+    const storeName = existing?.store_name?.trim() || status.storeName;
+    const defaults = createDefaultCollectionTemplates(storeName);
+    const now = new Date().toISOString();
+
+    if (existing) {
+      db.prepare('UPDATE admin_config SET collection_templates_json = ?, updated_at = ? WHERE id = 1').run(
+        JSON.stringify(defaults),
+        now,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO admin_config (id, password_hash, collection_templates_json, store_name, updated_at)
+         VALUES (1, '', ?, ?, ?)`,
+      ).run(JSON.stringify(defaults), storeName, now);
+    }
+
+    logAudit(
+      db,
+      'RESTAURACAO_TEMPLATES_COBRANCA',
+      'seguranca',
+      1,
+      'Templates de cobrança WhatsApp e SMS restaurados para os textos padrão.',
+    );
+
+    res.json({ ok: true, storeName, templates: defaults });
   });
 
   // ---------------- DASHBOARD ROUTE ----------------

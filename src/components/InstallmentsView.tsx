@@ -1,22 +1,43 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   CalendarCheck,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   DollarSign,
+  ExternalLink,
   FileText,
+  MessageSquare,
   Printer,
   Search,
   X,
 } from 'lucide-react';
 import { apiRequest, downloadProtectedFile } from '../api/client';
-import { PAYMENT_METHODS, type Installment, type PaymentHistoryItem } from '../shared/types';
+import {
+  buildSmsBillingUrl,
+  buildWhatsAppBillingUrl,
+  COLLECTION_SCENARIOS,
+  computeDaysOverdue,
+  createDefaultCollectionTemplates,
+  inferCollectionScenario,
+  renderCollectionMessage,
+} from '../shared/collectionTemplates';
+import {
+  PAYMENT_METHODS,
+  type CollectionChannel,
+  type CollectionScenarioKey,
+  type CollectionTemplatesSettings,
+  type Installment,
+  type PaymentHistoryItem,
+} from '../shared/types';
 import { formatBRL, formatCpf, formatDateBR, getTodayIsoDate } from '../shared/validators';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface InstallmentsViewProps {
   installments: Installment[];
+  storeName?: string;
   initialSearch?: string;
   onRefresh: () => Promise<void>;
   onGoToSimulator: () => void;
@@ -25,6 +46,7 @@ interface InstallmentsViewProps {
 
 export function InstallmentsView({
   installments,
+  storeName = 'CrediCell Celulares',
   initialSearch = '',
   onRefresh,
   onGoToSimulator,
@@ -45,6 +67,38 @@ export function InstallmentsView({
     installment: Installment;
     payments: PaymentHistoryItem[];
   } | null>(null);
+
+  const [collectionTemplates, setCollectionTemplates] = useState<CollectionTemplatesSettings>(() =>
+    createDefaultCollectionTemplates(storeName),
+  );
+  const [effectiveStoreName, setEffectiveStoreName] = useState(storeName);
+  const [collectTarget, setCollectTarget] = useState<Installment | null>(null);
+  const [collectChannel, setCollectChannel] = useState<CollectionChannel>('whatsapp');
+  const [collectScenario, setCollectScenario] = useState<CollectionScenarioKey>('upcoming');
+  const [collectMessage, setCollectMessage] = useState('');
+  const [copiedCollectMsg, setCopiedCollectMsg] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    async function loadTemplates() {
+      try {
+        const res = await apiRequest<{
+          storeName: string;
+          templates: CollectionTemplatesSettings;
+        }>('/api/security/collection-templates');
+        if (active) {
+          setCollectionTemplates(res.templates);
+          setEffectiveStoreName(res.storeName || storeName);
+        }
+      } catch {
+        // Fallback safely to defaults if unconfigured
+      }
+    }
+    void loadTemplates();
+    return () => {
+      active = false;
+    };
+  }, [storeName]);
 
   const summary = useMemo(() => {
     let overdueCount = 0;
@@ -157,6 +211,68 @@ export function InstallmentsView({
       await downloadProtectedFile(`/api/payments/${receiptCode}/receipt.pdf`, `recibo-${receiptCode}.pdf`);
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    }
+  }
+
+  function buildRenderedForInstallment(
+    inst: Installment,
+    channel: CollectionChannel,
+    scenario: CollectionScenarioKey,
+    templates: CollectionTemplatesSettings,
+  ): string {
+    const today = getTodayIsoDate();
+    const remaining = Math.max(0, inst.amount - inst.paid_amount);
+    const daysOverdue = computeDaysOverdue(inst.due_date, today);
+    const templateText = templates[channel][scenario];
+    return renderCollectionMessage(templateText, {
+      clientName: inst.client_name ?? 'Cliente',
+      amountFormatted: formatBRL(remaining > 0 ? remaining : inst.amount),
+      dueDateFormatted: formatDateBR(inst.due_date),
+      installmentLabel: `${inst.installment_number}/${inst.installments_count ?? 1}`,
+      contractCode: inst.contract_code ?? '',
+      deviceName: inst.device_snapshot_name ?? '',
+      daysOverdue,
+      storeName: effectiveStoreName,
+      pixKey: templates.pixKey,
+      signature: templates.signature,
+      includeDeviceDetails: templates.includeDeviceDetails,
+    });
+  }
+
+  function openCollectModal(inst: Installment) {
+    const today = getTodayIsoDate();
+    const initialChannel: CollectionChannel = collectionTemplates.whatsappEnabled
+      ? 'whatsapp'
+      : 'sms';
+    const initialScenario = inferCollectionScenario(inst.due_date, today);
+    setCollectTarget(inst);
+    setCollectChannel(initialChannel);
+    setCollectScenario(initialScenario);
+    setCollectMessage(
+      buildRenderedForInstallment(inst, initialChannel, initialScenario, collectionTemplates),
+    );
+    setCopiedCollectMsg(false);
+  }
+
+  function switchCollectTemplate(nextChannel: CollectionChannel, nextScenario: CollectionScenarioKey) {
+    setCollectChannel(nextChannel);
+    setCollectScenario(nextScenario);
+    if (collectTarget) {
+      setCollectMessage(
+        buildRenderedForInstallment(collectTarget, nextChannel, nextScenario, collectionTemplates),
+      );
+    }
+  }
+
+  async function handleCopyCollectMessage() {
+    if (!collectMessage.trim()) return;
+    try {
+      await navigator.clipboard.writeText(collectMessage);
+      setCopiedCollectMsg(true);
+      onNotify('Mensagem de cobrança copiada.');
+      setTimeout(() => setCopiedCollectMsg(false), 2000);
+    } catch {
+      onNotify('Copie o texto manualmente.', 'error');
     }
   }
 
@@ -378,6 +494,19 @@ export function InstallmentsView({
                             <DollarSign className="h-3.5 w-3.5" />
                             <span>{eff === 'paga' ? 'Novo Lanç.' : 'Receber'}</span>
                           </button>
+
+                          {eff !== 'paga' &&
+                            (collectionTemplates.whatsappEnabled || collectionTemplates.smsEnabled) && (
+                              <button
+                                type="button"
+                                onClick={() => openCollectModal(inst)}
+                                aria-label={`Cobrar parcela ${inst.installment_number} de ${inst.client_name} via WhatsApp ou SMS`}
+                                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                <MessageSquare className="h-3.5 w-3.5" />
+                                <span>Cobrar</span>
+                              </button>
+                            )}
 
                           {inst.paid_amount > 0 && (
                             <button
@@ -629,6 +758,141 @@ export function InstallmentsView({
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* WhatsApp & SMS Collection Message Modal */}
+      {collectTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-[1px] dark:bg-slate-950/75"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="collection-modal-title"
+        >
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl sm:p-7 dark:border-slate-800 dark:bg-[#0E1525]">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-4 dark:border-slate-800">
+              <div>
+                <h3 id="collection-modal-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Enviar Cobrança · Parcela #{collectTarget.installment_number}/{collectTarget.installments_count}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                  {collectTarget.client_name} · {collectTarget.client_phone || 'Sem telefone cadastrado'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCollectTarget(null)}
+                aria-label="Fechar janela de cobrança"
+                className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-4">
+              <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-[#141D30]">
+                {collectionTemplates.whatsappEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => switchCollectTemplate('whatsapp', collectScenario)}
+                    className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      collectChannel === 'whatsapp'
+                        ? 'bg-white text-slate-900 shadow-sm dark:bg-[#090D16] dark:text-white'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    WhatsApp
+                  </button>
+                )}
+                {collectionTemplates.smsEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => switchCollectTemplate('sms', collectScenario)}
+                    className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      collectChannel === 'sms'
+                        ? 'bg-white text-slate-900 shadow-sm dark:bg-[#090D16] dark:text-white'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    SMS
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 sm:grid-cols-4 dark:bg-[#141D30]">
+                {COLLECTION_SCENARIOS.map((sc) => (
+                  <button
+                    key={sc.key}
+                    type="button"
+                    onClick={() => switchCollectTemplate(collectChannel, sc.key)}
+                    className={`rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      collectScenario === sc.key
+                        ? 'bg-white text-slate-900 shadow-sm dark:bg-[#090D16] dark:text-white'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {sc.label}
+                  </button>
+                ))}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="collect-message-editor"
+                  className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Mensagem Gerada ({collectChannel === 'whatsapp' ? 'WhatsApp' : 'SMS'})
+                </label>
+                <textarea
+                  id="collect-message-editor"
+                  rows={5}
+                  value={collectMessage}
+                  onChange={(e) => setCollectMessage(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 dark:border-slate-700 dark:bg-[#0B111E] dark:text-slate-100"
+                />
+              </div>
+
+              {(() => {
+                const actionUrl =
+                  collectChannel === 'whatsapp'
+                    ? buildWhatsAppBillingUrl(
+                        collectTarget.client_phone ?? '',
+                        collectMessage,
+                        collectionTemplates.countryCode,
+                      )
+                    : buildSmsBillingUrl(collectTarget.client_phone ?? '', collectMessage);
+
+                return (
+                  <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-100 pt-4 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyCollectMessage()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-[#141D30] dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      {copiedCollectMsg ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                      <span>{copiedCollectMsg ? 'Copiado' : 'Copiar Mensagem'}</span>
+                    </button>
+
+                    {actionUrl ? (
+                      <a
+                        href={actionUrl}
+                        target={collectChannel === 'whatsapp' ? '_blank' : undefined}
+                        rel={collectChannel === 'whatsapp' ? 'noopener noreferrer' : undefined}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 whitespace-nowrap dark:bg-teal-600 dark:hover:bg-teal-500"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>{collectChannel === 'whatsapp' ? 'Abrir WhatsApp' : 'Enviar via SMS'}</span>
+                      </a>
+                    ) : (
+                      <span className="text-xs text-amber-700 dark:text-amber-300">
+                        Telefone do cliente inválido para link direto.
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>
