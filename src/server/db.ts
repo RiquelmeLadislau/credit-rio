@@ -29,6 +29,10 @@ const DB_PATH = path.resolve(DATA_DIR, 'crediario.db');
 let dbInstance: DbLike | null = null;
 let initPromise: Promise<DbLike> | null = null;
 
+export function isServerlessRuntime(): boolean {
+  return isServerless;
+}
+
 export function getDataPaths() {
   return { DATA_DIR, BACKUP_DIR, DB_PATH };
 }

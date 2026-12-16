@@ -541,4 +541,89 @@ describe('Casos de Uso de Login, Cadastro Único por E-mail e Redefinição de S
       else process.env.SESSION_SECRET = prevSession;
     }
   });
+
+  test('9. Sessão persistente em cookie HttpOnly, logout, CSRF e recuperação automática em ambiente serverless após fechar o site', async () => {
+    // 1. Login emite cookies HttpOnly credicell_session e credicell_vault
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'CrediCell-SPA' },
+      body: JSON.stringify({ email: 'novo@credicell.com.br', password: 'otp888' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookies = loginRes.headers.getSetCookie();
+    const sessionPair = setCookies.find((c) => c.startsWith('credicell_session='))?.split(';')[0] ?? '';
+    const vaultPair = setCookies.find((c) => c.startsWith('credicell_vault='))?.split(';')[0] ?? '';
+    assert.ok(sessionPair.includes('='), 'Cookie credicell_session deve ser emitido');
+    assert.ok(vaultPair.includes('='), 'Cookie credicell_vault deve ser emitido');
+    assert.ok(setCookies.some((c) => c.includes('HttpOnly')));
+
+    // 2. Ao reabrir o site com apenas os cookies (sem Bearer token), usuário continua autenticado
+    const statusWithCookie = await fetch(`${baseUrl}/api/auth/status`, {
+      headers: { Cookie: `${sessionPair}; ${vaultPair}` },
+    });
+    assert.equal(statusWithCookie.status, 200);
+    const statusJson = (await statusWithCookie.json()) as { configured: boolean; authenticated: boolean };
+    assert.equal(statusJson.configured, true);
+    assert.equal(statusJson.authenticated, true);
+
+    const dashWithCookie = await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { Cookie: `${sessionPair}; ${vaultPair}` },
+    });
+    assert.equal(dashWithCookie.status, 200);
+
+    // 3. Mutação via cookie sem X-Requested-With nem Origin correspondente é bloqueada (403 CSRF)
+    const csrfBlocked = await fetch(`${baseUrl}/api/backup/snapshot`, {
+      method: 'POST',
+      headers: { Cookie: sessionPair },
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    const csrfAllowed = await fetch(`${baseUrl}/api/backup/snapshot`, {
+      method: 'POST',
+      headers: { Cookie: sessionPair, 'X-Requested-With': 'CrediCell-SPA' },
+    });
+    assert.equal(csrfAllowed.status, 201);
+
+    // 4. Logout limpa credicell_session e preserva credicell_vault
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: `${sessionPair}; ${vaultPair}`, 'X-Requested-With': 'CrediCell-SPA' },
+    });
+    assert.equal(logoutRes.status, 200);
+    const logoutCookies = logoutRes.headers.getSetCookie();
+    assert.ok(logoutCookies.some((c) => c.startsWith('credicell_session=;') && c.includes('Max-Age=0')));
+
+    // 5. Simula cold start serverless (/tmp SQLite vazio) enviando apenas credicell_vault após sair do sistema
+    const db = getDb();
+    db.prepare('DELETE FROM admin_config WHERE id = 1').run();
+    process.env.CREDICELL_ENABLE_VAULT_RESTORE = '1';
+    try {
+      const statusAfterColdStart = await fetch(`${baseUrl}/api/auth/status`, {
+        headers: { Cookie: vaultPair },
+      });
+      assert.equal(statusAfterColdStart.status, 200);
+      const restoredStatus = (await statusAfterColdStart.json()) as {
+        configured: boolean;
+        emailConfigured: boolean;
+        authenticated: boolean;
+      };
+      assert.equal(restoredStatus.configured, true);
+      assert.equal(restoredStatus.emailConfigured, true);
+      assert.equal(restoredStatus.authenticated, false);
+
+      // Login volta a funcionar normalmente com e-mail e senha mesmo após /tmp zerado
+      const loginAfterRestore = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'CrediCell-SPA',
+          Cookie: vaultPair,
+        },
+        body: JSON.stringify({ email: 'novo@credicell.com.br', password: 'otp888' }),
+      });
+      assert.equal(loginAfterRestore.status, 200);
+    } finally {
+      delete process.env.CREDICELL_ENABLE_VAULT_RESTORE;
+    }
+  });
 });

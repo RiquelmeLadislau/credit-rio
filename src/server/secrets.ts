@@ -9,21 +9,39 @@ function getServerlessEnvKey(): Buffer | null {
   );
   if (!isServerless) return null;
 
-  const envMaterial = [
+  const stableProjectMaterial = [
     process.env.ADMIN_PASSCODE?.trim() ?? '',
     process.env.ADMIN_RECOVERY_KEY?.trim() ?? '',
     process.env.SMTP_PASS?.trim() ?? '',
     process.env.GEMINI_API_KEY?.trim() ?? '',
     process.env.VERCEL_PROJECT_ID?.trim() ?? '',
     process.env.VERCEL_ORG_ID?.trim() ?? '',
-    process.env.VERCEL_DEPLOYMENT_ID?.trim() ?? '',
+    process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() ?? '',
+    process.env.VERCEL_GIT_REPO_ID?.trim() ?? '',
+    process.env.VERCEL_GIT_REPO_OWNER?.trim() ?? '',
+    process.env.VERCEL_GIT_REPO_SLUG?.trim() ?? '',
   ].filter(Boolean);
 
-  if (envMaterial.length === 0) return null;
+  if (stableProjectMaterial.length > 0) {
+    return crypto
+      .createHash('sha256')
+      .update(`credicell-serverless-session:${stableProjectMaterial.join('|')}`)
+      .digest();
+  }
+
+  const deploymentFallbackMaterial = [
+    process.env.VERCEL_ENV?.trim() ?? '',
+    process.env.VERCEL_URL?.trim() ?? '',
+    process.env.VERCEL_DEPLOYMENT_ID?.trim() ?? '',
+    process.env.VERCEL_REGION?.trim() ?? '',
+    process.env.AWS_LAMBDA_FUNCTION_NAME?.trim() ?? '',
+  ].filter(Boolean);
+
+  if (deploymentFallbackMaterial.length === 0) return null;
 
   return crypto
     .createHash('sha256')
-    .update(`credicell-serverless-session:${envMaterial.join('|')}`)
+    .update(`credicell-serverless-fallback:${deploymentFallbackMaterial.join('|')}`)
     .digest();
 }
 

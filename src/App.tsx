@@ -158,6 +158,7 @@ export default function App() {
           maskedEmail: string;
           smtpConfigured: boolean;
           storeName: string;
+          authenticated?: boolean;
         }>('/api/auth/status');
         setAuthStatus({
           checked: true,
@@ -167,7 +168,7 @@ export default function App() {
           maskedEmail: res.maskedEmail ?? '',
           smtpConfigured: Boolean(res.smtpConfigured),
           storeName: res.storeName,
-          authenticated: false,
+          authenticated: Boolean(res.authenticated),
         });
       } catch {
         setAuthStatus((prev) => ({ ...prev, checked: true }));
@@ -232,7 +233,12 @@ export default function App() {
     });
   }
 
-  function handleLogout() {
+  async function handleLogout() {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore network error on logout
+    }
     setAuthToken(null);
     setToasts([]);
     setActiveTab('dashboard');

@@ -13,11 +13,14 @@ export async function apiRequest<T>(url: string, options: RequestInit = {}): Pro
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'CrediCell-SPA');
+  }
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, { ...options, headers, credentials: 'include' });
   if (!res.ok) {
     let message = `Erro ${res.status}`;
     let extra: Record<string, unknown> = {};
@@ -46,10 +49,13 @@ export async function downloadProtectedFile(
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'CrediCell-SPA');
+  }
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, { ...options, headers, credentials: 'include' });
   if (!res.ok) {
     let message = 'Falha ao gerar arquivo.';
     try {

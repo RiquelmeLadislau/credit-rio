@@ -27,16 +27,29 @@ import {
 } from '../shared/validators.js';
 import {
   authenticateAdmin,
+  createSessionToken,
   generateAdminRecoveryKey,
   getAuthStatus,
   hashPassword,
   requestPasswordResetEmailCode,
   requireAuth,
   resetAdminPassword,
+  restoreAdminVaultIfMissing,
+  sealAdminVault,
   setupFirstAdminPassword,
   verifyPassword,
 } from './auth.js';
 import { ensureDbInitialized, getDataPaths, getDb, logAudit } from './db.js';
+import {
+  buildCookieString,
+  isHttpsRequest,
+  parseCookieHeader,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
+  validateCookieMutationCsrf,
+  VAULT_COOKIE_NAME,
+  VAULT_TTL_SECONDS,
+} from './sessionCookies.js';
 import {
   getEffectiveSmtpConfig,
   listRecentEmailLogs,
@@ -65,13 +78,58 @@ function isSafeImageSrc(value: unknown): value is string {
   return false;
 }
 
+function attachAuthCookies(req: Request, res: Response, token: string): void {
+  const secureSameSiteNone = isHttpsRequest(req);
+  const cookies = [
+    buildCookieString(SESSION_COOKIE_NAME, token, {
+      maxAgeSeconds: SESSION_TTL_SECONDS,
+      secureSameSiteNone,
+    }),
+  ];
+  const sealedVault = sealAdminVault();
+  if (sealedVault) {
+    cookies.push(
+      buildCookieString(VAULT_COOKIE_NAME, sealedVault, {
+        maxAgeSeconds: VAULT_TTL_SECONDS,
+        secureSameSiteNone,
+      }),
+    );
+  }
+  res.setHeader('Set-Cookie', cookies);
+}
+
+function refreshVaultCookie(req: Request, res: Response): void {
+  const sealedVault = sealAdminVault();
+  if (!sealedVault) return;
+  res.setHeader(
+    'Set-Cookie',
+    buildCookieString(VAULT_COOKIE_NAME, sealedVault, {
+      maxAgeSeconds: VAULT_TTL_SECONDS,
+      secureSameSiteNone: isHttpsRequest(req),
+    }),
+  );
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    buildCookieString(SESSION_COOKIE_NAME, '', {
+      maxAgeSeconds: 0,
+      secureSameSiteNone: isHttpsRequest(req),
+    }),
+  );
+}
+
 export function createApiApp(): express.Express {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
 
-  app.use('/api', async (_req, _res, next) => {
+  app.use('/api', async (req, _res, next) => {
     try {
       await ensureDbInitialized();
+      const cookies = parseCookieHeader(req.headers.cookie);
+      restoreAdminVaultIfMissing(cookies[VAULT_COOKIE_NAME]);
       next();
     } catch (err) {
       next(err);
@@ -79,8 +137,13 @@ export function createApiApp(): express.Express {
   });
 
   // ---------------- AUTH ROUTES ----------------
-  app.get('/api/auth/status', (_req, res) => {
-    res.json(getAuthStatus());
+  app.get('/api/auth/status', (req, res) => {
+    const status = getAuthStatus(req);
+    const cookies = parseCookieHeader(req.headers.cookie);
+    if (!status.authenticated && cookies[SESSION_COOKIE_NAME]) {
+      clearSessionCookie(req, res);
+    }
+    res.json(status);
   });
 
   app.post('/api/auth/setup', (req, res) => {
@@ -99,7 +162,8 @@ export function createApiApp(): express.Express {
         return;
       }
       const token = setupFirstAdminPassword(password.trim(), storeName, adminEmail);
-      res.json({ token, ...getAuthStatus() });
+      attachAuthCookies(req, res, token);
+      res.json({ token, ...getAuthStatus(), authenticated: true });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -125,7 +189,17 @@ export function createApiApp(): express.Express {
       });
       return;
     }
-    res.json({ token, ...getAuthStatus() });
+    attachAuthCookies(req, res, token);
+    res.json({ token, ...getAuthStatus(), authenticated: true });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    if (!validateCookieMutationCsrf(req)) {
+      res.status(403).json({ error: 'Solicitação bloqueada por verificação de origem (CSRF).' });
+      return;
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   app.post('/api/auth/change-password', requireAuth, (req, res) => {
@@ -170,7 +244,9 @@ export function createApiApp(): express.Express {
       summary: 'A senha administrativa da loja foi atualizada pelo painel de configurações.',
       rows: [{ label: 'Loja', value: nextStoreName }],
     });
-    res.json({ ok: true, storeName: nextStoreName });
+    const nextToken = createSessionToken('admin');
+    attachAuthCookies(req, res, nextToken);
+    res.json({ ok: true, storeName: nextStoreName, token: nextToken });
   });
 
   app.post('/api/auth/request-email-code', async (req, res) => {
@@ -214,13 +290,15 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    res.json({ token: result.token, ...getAuthStatus() });
+    attachAuthCookies(req, res, result.token);
+    res.json({ token: result.token, ...getAuthStatus(), authenticated: true });
   });
 
-  app.post('/api/auth/recovery-key', requireAuth, (_req, res) => {
+  app.post('/api/auth/recovery-key', requireAuth, (req, res) => {
     try {
       const recoveryKey = generateAdminRecoveryKey();
-      res.json({ recoveryKey, ...getAuthStatus() });
+      refreshVaultCookie(req, res);
+      res.json({ recoveryKey, ...getAuthStatus(req) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -396,6 +474,20 @@ export function createApiApp(): express.Express {
     }
 
     const updatedSmtp = getEffectiveSmtpConfig();
+    if (emailChanged) {
+      const nextToken = createSessionToken('admin');
+      attachAuthCookies(req, res, nextToken);
+      res.json({
+        ok: true,
+        token: nextToken,
+        storeName: cleanStoreName,
+        adminEmail: cleanEmail,
+        emailConfigured: !status.envManaged && isValidEmail(cleanEmail),
+        smtpConfigured: updatedSmtp.configured,
+      });
+      return;
+    }
+    refreshVaultCookie(req, res);
     res.json({
       ok: true,
       storeName: cleanStoreName,
@@ -576,6 +668,7 @@ export function createApiApp(): express.Express {
     );
 
     const updatedSmtp = getEffectiveSmtpConfig();
+    refreshVaultCookie(req, res);
     res.json({
       ok: true,
       host: cleanHost,
@@ -683,10 +776,11 @@ export function createApiApp(): express.Express {
       `Templates de cobrança WhatsApp (${validated.whatsappEnabled ? 'ativo' : 'inativo'}) e SMS (${validated.smsEnabled ? 'ativo' : 'inativo'}) atualizados.`,
     );
 
+    refreshVaultCookie(req, res);
     res.json({ ok: true, storeName, templates: validated });
   });
 
-  app.post('/api/security/collection-templates/reset', requireAuth, (_req, res) => {
+  app.post('/api/security/collection-templates/reset', requireAuth, (req, res) => {
     const db = getDb();
     const status = getAuthStatus();
     const existing = db
@@ -722,6 +816,7 @@ export function createApiApp(): express.Express {
       'Templates de cobrança WhatsApp e SMS restaurados para os textos padrão.',
     );
 
+    refreshVaultCookie(req, res);
     res.json({ ok: true, storeName, templates: defaults });
   });
 

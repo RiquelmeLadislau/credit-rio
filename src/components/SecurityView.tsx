@@ -12,7 +12,7 @@ import {
   Server,
   Shield,
 } from 'lucide-react';
-import { apiRequest, downloadProtectedFile } from '../api/client';
+import { apiRequest, downloadProtectedFile, getAuthToken, setAuthToken } from '../api/client';
 import { DEFAULT_EMAIL_PREFS, maskEmail } from '../shared/emailAccount';
 import type {
   AuditLog,
@@ -166,6 +166,7 @@ export function SecurityView({
     try {
       const res = await apiRequest<{
         ok: boolean;
+        token?: string;
         storeName: string;
         adminEmail: string;
         emailConfigured: boolean;
@@ -186,6 +187,9 @@ export function SecurityView({
           },
         }),
       });
+      if (res.token && getAuthToken()) {
+        setAuthToken(res.token);
+      }
       onStoreNameChanged(res.storeName);
       onAccountUpdated?.({
         storeName: res.storeName,
@@ -302,7 +306,7 @@ export function SecurityView({
 
     setSavingPassword(true);
     try {
-      const res = await apiRequest<{ storeName: string }>('/api/auth/change-password', {
+      const res = await apiRequest<{ storeName: string; token?: string }>('/api/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({
           currentPassword,
@@ -310,6 +314,9 @@ export function SecurityView({
           storeName: nextStoreName,
         }),
       });
+      if (res.token && getAuthToken()) {
+        setAuthToken(res.token);
+      }
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');

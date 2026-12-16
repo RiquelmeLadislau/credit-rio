@@ -7,9 +7,15 @@ import {
   maskEmail,
   normalizeEmail,
 } from '../shared/emailAccount.js';
-import { getDb, logAudit } from './db.js';
+import { getDb, isServerlessRuntime, logAudit } from './db.js';
 import { getEffectiveSmtpConfig, notifyStoreEventRealtime, sendEmailNow } from './mailer.js';
-import { getSigningKey } from './secrets.js';
+import { decryptSecret, encryptSecret, getSigningKey } from './secrets.js';
+import {
+  parseCookieHeader,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+  validateCookieMutationCsrf,
+} from './sessionCookies.js';
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -37,11 +43,32 @@ export function verifyEnvPasscode(candidate: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function createSessionToken(role = 'admin'): string {
+function getCurrentCredentialFingerprint(): string | null {
+  const envManaged = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  if (envManaged) return 'env';
+
+  try {
+    const db = getDb();
+    const row = db
+      .prepare('SELECT password_hash, admin_email FROM admin_config WHERE id = 1')
+      .get() as { password_hash: string; admin_email: string | null } | undefined;
+    if (!row?.password_hash) return null;
+    return crypto
+      .createHash('sha256')
+      .update(`${row.password_hash}|${row.admin_email ?? ''}`)
+      .digest('hex')
+      .slice(0, 16);
+  } catch {
+    return null;
+  }
+}
+
+export function createSessionToken(role = 'admin', ttlMs = SESSION_TTL_MS): string {
   const payload = {
     role,
+    ver: getCurrentCredentialFingerprint() ?? 'setup',
     iat: Date.now(),
-    exp: Date.now() + 1000 * 60 * 60 * 12, // 12 hours
+    exp: Date.now() + ttlMs,
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
@@ -71,15 +98,142 @@ export function verifySessionToken(token: string): { role: string; exp: number }
   try {
     const decoded = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as {
       role?: string;
+      ver?: string;
       exp?: number;
     };
     if (!decoded.exp || decoded.exp < Date.now()) {
       return null;
     }
+
+    const currentFingerprint = getCurrentCredentialFingerprint();
+    if (!currentFingerprint) {
+      return null;
+    }
+    if (decoded.ver && decoded.ver !== currentFingerprint) {
+      return null;
+    }
+
     return { role: decoded.role ?? 'admin', exp: decoded.exp };
   } catch {
     return null;
   }
+}
+
+export function sealAdminVault(): string | null {
+  try {
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT password_hash, recovery_hash, admin_email, email_realtime_enabled, email_prefs_json,
+                smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass_enc, smtp_from,
+                collection_templates_json, store_name, updated_at
+         FROM admin_config WHERE id = 1`,
+      )
+      .get() as Record<string, unknown> | undefined;
+
+    if (!row || typeof row.password_hash !== 'string' || !row.password_hash) {
+      return null;
+    }
+
+    return encryptSecret(JSON.stringify({ v: 1, ...row }));
+  } catch {
+    return null;
+  }
+}
+
+export function restoreAdminVaultIfMissing(vaultCookie: string | undefined): boolean {
+  const allowVaultRestore =
+    isServerlessRuntime() || process.env.CREDICELL_ENABLE_VAULT_RESTORE === '1';
+  if (!allowVaultRestore || !vaultCookie) {
+    return false;
+  }
+
+  try {
+    const db = getDb();
+    const existing = db.prepare('SELECT id FROM admin_config WHERE id = 1').get();
+    if (existing) {
+      return false;
+    }
+
+    const rawJson = decryptSecret(vaultCookie);
+    if (!rawJson) return false;
+
+    const data = JSON.parse(rawJson) as Record<string, unknown>;
+    if (data.v !== 1) return false;
+
+    const passwordHash = typeof data.password_hash === 'string' ? data.password_hash : '';
+    if (!passwordHash || !passwordHash.includes(':')) return false;
+
+    const adminEmail =
+      typeof data.admin_email === 'string' && isValidEmail(data.admin_email)
+        ? normalizeEmail(data.admin_email)
+        : null;
+    const recoveryHash = typeof data.recovery_hash === 'string' ? data.recovery_hash : null;
+    const emailRealtimeEnabled = Number(data.email_realtime_enabled ?? 1) ? 1 : 0;
+    const emailPrefsJson =
+      typeof data.email_prefs_json === 'string'
+        ? data.email_prefs_json
+        : JSON.stringify(DEFAULT_EMAIL_PREFS);
+    const smtpHost = typeof data.smtp_host === 'string' ? data.smtp_host : null;
+    const smtpPort = Number.isInteger(Number(data.smtp_port)) ? Number(data.smtp_port) : 465;
+    const smtpSecure = Number(data.smtp_secure ?? 1) ? 1 : 0;
+    const smtpUser = typeof data.smtp_user === 'string' ? data.smtp_user : null;
+    const smtpPassEnc = typeof data.smtp_pass_enc === 'string' ? data.smtp_pass_enc : null;
+    const smtpFrom = typeof data.smtp_from === 'string' ? data.smtp_from : null;
+    const collectionTemplatesJson =
+      typeof data.collection_templates_json === 'string' ? data.collection_templates_json : null;
+    const storeName =
+      typeof data.store_name === 'string' && data.store_name.trim()
+        ? data.store_name.trim()
+        : 'CrediCell Celulares';
+    const updatedAt =
+      typeof data.updated_at === 'string' && data.updated_at
+        ? data.updated_at
+        : new Date().toISOString();
+
+    db.prepare(
+      `INSERT OR IGNORE INTO admin_config (
+        id, password_hash, recovery_hash, admin_email, email_realtime_enabled, email_prefs_json,
+        smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass_enc, smtp_from,
+        collection_templates_json, store_name, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      passwordHash,
+      recoveryHash,
+      adminEmail,
+      emailRealtimeEnabled,
+      emailPrefsJson,
+      smtpHost,
+      smtpPort,
+      smtpSecure,
+      smtpUser,
+      smtpPassEnc,
+      smtpFrom,
+      collectionTemplatesJson,
+      storeName,
+      updatedAt,
+    );
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function extractAuthToken(req: Request): { token: string | null; via: 'bearer' | 'cookie' | null } {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice('Bearer '.length).trim();
+    if (bearer) return { token: bearer, via: 'bearer' };
+  }
+
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    return { token: cookieToken, via: 'cookie' };
+  }
+
+  return { token: null, via: null };
 }
 
 export function verifyEnvRecoveryKey(candidate: string): boolean {
@@ -90,7 +244,7 @@ export function verifyEnvRecoveryKey(candidate: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function getAuthStatus(): {
+export function getAuthStatus(req?: Request): {
   configured: boolean;
   envManaged: boolean;
   emailConfigured: boolean;
@@ -98,6 +252,7 @@ export function getAuthStatus(): {
   storeName: string;
   hasRecoveryKey: boolean;
   smtpConfigured: boolean;
+  authenticated: boolean;
 } {
   const db = getDb();
   const row = db
@@ -118,6 +273,14 @@ export function getAuthStatus(): {
   const emailConfigured = !envManaged && Boolean(cleanEmail && isValidEmail(cleanEmail));
   const smtp = getEffectiveSmtpConfig();
 
+  let authenticated = false;
+  if (req && configured) {
+    const { token } = extractAuthToken(req);
+    if (token && verifySessionToken(token)) {
+      authenticated = true;
+    }
+  }
+
   return {
     configured,
     envManaged,
@@ -126,6 +289,7 @@ export function getAuthStatus(): {
     storeName: row?.store_name ?? 'CrediCell Celulares',
     hasRecoveryKey,
     smtpConfigured: smtp.configured,
+    authenticated,
   };
 }
 
@@ -464,16 +628,22 @@ export function resetAdminPassword(params: {
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  const { token, via } = extractAuthToken(req);
+  if (!token) {
     res.status(401).json({ error: 'Autenticação necessária. Faça login para continuar.' });
     return;
   }
-  const token = authHeader.slice('Bearer '.length).trim();
+
   const session = verifySessionToken(token);
   if (!session) {
     res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente.' });
     return;
   }
+
+  if (via === 'cookie' && !validateCookieMutationCsrf(req)) {
+    res.status(403).json({ error: 'Solicitação bloqueada por verificação de origem (CSRF).' });
+    return;
+  }
+
   next();
 }
