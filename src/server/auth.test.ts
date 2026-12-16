@@ -406,4 +406,139 @@ describe('Casos de Uso de Login, Cadastro Único por E-mail e Redefinição de S
       delete process.env.ADMIN_PASSCODE;
     }
   });
+
+  test('8. Configurações (/api/security/smtp) e estabilidade da chave de sessão em ambiente serverless', async () => {
+    const { getSigningKey } = await import('./secrets.js');
+
+    // Sem autenticação, rotas SMTP devem retornar 401
+    const unauthGet = await requestJson('/api/security/smtp');
+    assert.equal(unauthGet.status, 401);
+
+    const unauthPut = await requestJson('/api/security/smtp', {
+      method: 'PUT',
+      body: { host: 'smtp.gmail.com', port: 465, user: 'loja@gmail.com' },
+    });
+    assert.equal(unauthPut.status, 401);
+
+    // Faz login com a conta atual para obter token válido
+    const loginRes = await requestJson<{ token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'novo@credicell.com.br', password: 'otp888' },
+    });
+    assert.equal(loginRes.status, 200);
+    currentToken = loginRes.data.token;
+
+    // GET inicial não expõe senha e mostra estado não configurado
+    const initialSmtp = await requestJson<{
+      host: string;
+      port: number;
+      hasPassword: boolean;
+      configured: boolean;
+      smtp_pass_enc?: string;
+    }>('/api/security/smtp', { token: currentToken });
+    assert.equal(initialSmtp.status, 200);
+    assert.equal(initialSmtp.data.hasPassword, false);
+    assert.equal(initialSmtp.data.configured, false);
+    assert.equal(initialSmtp.data.smtp_pass_enc, undefined);
+
+    // Validação de porta inválida (400)
+    const badPort = await requestJson('/api/security/smtp', {
+      method: 'PUT',
+      token: currentToken,
+      body: { host: 'smtp.gmail.com', port: 99999, secure: true, user: 'loja@gmail.com' },
+    });
+    assert.equal(badPort.status, 400);
+
+    // Salva credenciais SMTP com senha criptografada em repouso
+    const saveSmtp = await requestJson<{
+      ok: boolean;
+      host: string;
+      port: number;
+      secure: boolean;
+      user: string;
+      from: string;
+      hasPassword: boolean;
+      configured: boolean;
+    }>('/api/security/smtp', {
+      method: 'PUT',
+      token: currentToken,
+      body: {
+        host: '127.0.0.1',
+        port: 1,
+        secure: false,
+        user: 'loja@credicell.com.br',
+        password: 'smtp-app-password-secreta',
+        from: 'CrediCell <loja@credicell.com.br>',
+      },
+    });
+    assert.equal(saveSmtp.status, 200);
+    assert.equal(saveSmtp.data.ok, true);
+    assert.equal(saveSmtp.data.hasPassword, true);
+    assert.equal(saveSmtp.data.configured, true);
+
+    // Reenvio sem informar senha preserva hasPassword=true e nunca vaza senha
+    const updateWithoutPw = await requestJson<{
+      hasPassword: boolean;
+      from: string;
+      password?: string;
+    }>('/api/security/smtp', {
+      method: 'PUT',
+      token: currentToken,
+      body: {
+        host: '127.0.0.1',
+        port: 1,
+        secure: false,
+        user: 'loja@credicell.com.br',
+        from: 'CrediCell Alertas <loja@credicell.com.br>',
+      },
+    });
+    assert.equal(updateWithoutPw.status, 200);
+    assert.equal(updateWithoutPw.data.hasPassword, true);
+    assert.equal(updateWithoutPw.data.from, 'CrediCell Alertas <loja@credicell.com.br>');
+    assert.equal(updateWithoutPw.data.password, undefined);
+
+    // Teste com destinatário inválido retorna 400
+    const badRecipient = await requestJson<{ ok: boolean }>('/api/security/smtp/test', {
+      method: 'POST',
+      token: currentToken,
+      body: { to: 'invalido' },
+    });
+    assert.equal(badRecipient.status, 400);
+
+    // Teste contra porta local fechada registra erro no email_logs e auditoria
+    const testFail = await requestJson<{
+      ok: boolean;
+      log: { id: number; status: string; recipient: string; error_message: string };
+    }>('/api/security/smtp/test', {
+      method: 'POST',
+      token: currentToken,
+      body: { to: 'admin@credicell.com.br' },
+    });
+    assert.equal(testFail.status, 200);
+    assert.equal(testFail.data.ok, false);
+    assert.equal(testFail.data.log.status, 'erro');
+    assert.equal(testFail.data.log.recipient, 'admin@credicell.com.br');
+    assert.ok(testFail.data.log.id > 0);
+    assert.ok(testFail.data.log.error_message.length > 0);
+
+    // Garante que instâncias serverless na Vercel derivam a mesma chave HMAC entre lambdas
+    const prevVercel = process.env.VERCEL;
+    const prevProj = process.env.VERCEL_PROJECT_ID;
+    const prevSession = process.env.SESSION_SECRET;
+    try {
+      delete process.env.SESSION_SECRET;
+      process.env.VERCEL = '1';
+      process.env.VERCEL_PROJECT_ID = 'prj_credicell_test';
+      const keyLambdaA = getSigningKey();
+      const keyLambdaB = getSigningKey();
+      assert.equal(Buffer.compare(keyLambdaA, keyLambdaB), 0);
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevProj === undefined) delete process.env.VERCEL_PROJECT_ID;
+      else process.env.VERCEL_PROJECT_ID = prevProj;
+      if (prevSession === undefined) delete process.env.SESSION_SECRET;
+      else process.env.SESSION_SECRET = prevSession;
+    }
+  });
 });

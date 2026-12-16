@@ -37,6 +37,7 @@ import {
   listRecentEmailLogs,
   notifyStoreEventRealtime,
   sendEmailNow,
+  testSmtpConnectionAndSend,
 } from './mailer.js';
 import {
   buildReportData,
@@ -439,6 +440,186 @@ export function createApiApp(): express.Express {
     );
 
     res.json({ ok: log.status === 'enviado', log });
+  });
+
+  app.get('/api/security/smtp', requireAuth, (_req, res) => {
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT admin_email, smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass_enc, smtp_from
+         FROM admin_config WHERE id = 1`,
+      )
+      .get() as
+      | {
+          admin_email: string | null;
+          smtp_host: string | null;
+          smtp_port: number | null;
+          smtp_secure: number | null;
+          smtp_user: string | null;
+          smtp_pass_enc: string | null;
+          smtp_from: string | null;
+        }
+      | undefined;
+
+    const smtp = getEffectiveSmtpConfig();
+    res.json({
+      host: smtp.envManaged ? smtp.host : row?.smtp_host ?? '',
+      port: smtp.envManaged ? smtp.port : Number(row?.smtp_port ?? 465),
+      secure: smtp.envManaged ? smtp.secure : row?.smtp_secure !== 0,
+      user: smtp.envManaged ? smtp.user : row?.smtp_user ?? '',
+      from: smtp.envManaged ? smtp.from : row?.smtp_from ?? '',
+      hasPassword: smtp.envManaged ? true : Boolean(row?.smtp_pass_enc),
+      envManaged: smtp.envManaged,
+      configured: smtp.configured,
+      adminEmail: row?.admin_email ?? '',
+    });
+  });
+
+  app.put('/api/security/smtp', requireAuth, (req, res) => {
+    const db = getDb();
+    const status = getAuthStatus();
+    const effective = getEffectiveSmtpConfig();
+
+    if (effective.envManaged) {
+      res.status(400).json({
+        error: 'As credenciais SMTP são gerenciadas pelas variáveis de ambiente do servidor.',
+      });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id, smtp_pass_enc FROM admin_config WHERE id = 1')
+      .get() as { id: number; smtp_pass_enc: string | null } | undefined;
+
+    if (!existing && !status.envManaged) {
+      res.status(400).json({ error: 'Configure o cadastro da loja antes de salvar o SMTP.' });
+      return;
+    }
+
+    const { host, port, secure, user, password, clearPassword, from } = req.body as {
+      host?: string;
+      port?: number | string;
+      secure?: boolean;
+      user?: string;
+      password?: string;
+      clearPassword?: boolean;
+      from?: string;
+    };
+
+    const cleanHost = typeof host === 'string' ? host.trim() : '';
+    const parsedPort = Number(port ?? 465);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      res.status(400).json({ error: 'Informe uma porta SMTP válida (entre 1 e 65535).' });
+      return;
+    }
+    const cleanUser = typeof user === 'string' ? user.trim() : '';
+    const cleanFrom = typeof from === 'string' ? from.trim() : '';
+    const nextSecure = secure === false ? 0 : 1;
+
+    if ((cleanHost || cleanUser) && (!cleanHost || !cleanUser)) {
+      res.status(400).json({ error: 'Informe o host SMTP e o usuário de autenticação.' });
+      return;
+    }
+
+    let nextPassEnc = existing?.smtp_pass_enc ?? null;
+    if (clearPassword) {
+      nextPassEnc = null;
+    } else if (typeof password === 'string' && password.trim().length > 0) {
+      nextPassEnc = encryptSecret(password.trim());
+    }
+
+    const now = new Date().toISOString();
+    if (existing) {
+      db.prepare(
+        `UPDATE admin_config
+         SET smtp_host = ?, smtp_port = ?, smtp_secure = ?, smtp_user = ?, smtp_pass_enc = ?, smtp_from = ?, updated_at = ?
+         WHERE id = 1`,
+      ).run(
+        cleanHost || null,
+        parsedPort,
+        nextSecure,
+        cleanUser || null,
+        nextPassEnc,
+        cleanFrom || null,
+        now,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO admin_config (
+          id, password_hash, smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass_enc, smtp_from, store_name, updated_at
+        ) VALUES (1, '', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        cleanHost || null,
+        parsedPort,
+        nextSecure,
+        cleanUser || null,
+        nextPassEnc,
+        cleanFrom || null,
+        status.storeName,
+        now,
+      );
+    }
+
+    logAudit(
+      db,
+      'ATUALIZACAO_SMTP',
+      'seguranca',
+      1,
+      cleanHost
+        ? `Credenciais SMTP atualizadas (${cleanHost}:${parsedPort}).`
+        : 'Credenciais SMTP limpas no painel.',
+    );
+
+    const updatedSmtp = getEffectiveSmtpConfig();
+    res.json({
+      ok: true,
+      host: cleanHost,
+      port: parsedPort,
+      secure: nextSecure === 1,
+      user: cleanUser,
+      from: cleanFrom,
+      hasPassword: Boolean(nextPassEnc),
+      envManaged: false,
+      configured: updatedSmtp.configured,
+    });
+  });
+
+  app.post('/api/security/smtp/test', requireAuth, async (req, res) => {
+    const db = getDb();
+    const { host, port, secure, user, password, from, to } = (req.body ?? {}) as {
+      host?: string;
+      port?: number | string;
+      secure?: boolean;
+      user?: string;
+      password?: string;
+      from?: string;
+      to?: string;
+    };
+
+    const result = await testSmtpConnectionAndSend({
+      host: typeof host === 'string' ? host : undefined,
+      port: port !== undefined ? Number(port) : undefined,
+      secure: typeof secure === 'boolean' ? secure : undefined,
+      user: typeof user === 'string' ? user : undefined,
+      password: typeof password === 'string' ? password : undefined,
+      from: typeof from === 'string' ? from : undefined,
+      to: typeof to === 'string' ? to : undefined,
+    });
+
+    logAudit(
+      db,
+      'TESTE_SMTP',
+      'seguranca',
+      1,
+      `Teste de conexão SMTP (${result.log.status}) para ${result.log.recipient || 'sem destino'}.`,
+    );
+
+    if (!result.ok && result.log.id === 0) {
+      res.status(400).json({ ok: false, error: result.message, log: result.log });
+      return;
+    }
+
+    res.json(result);
   });
 
   // ---------------- DASHBOARD ROUTE ----------------

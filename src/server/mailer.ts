@@ -169,6 +169,152 @@ export async function sendEmailNow(params: {
   };
 }
 
+export async function testSmtpConnectionAndSend(overrides?: {
+  host?: string;
+  port?: number;
+  secure?: boolean;
+  user?: string;
+  password?: string;
+  from?: string;
+  to?: string;
+}): Promise<{ ok: boolean; message: string; log: EmailLogItem }> {
+  const db = getDb();
+  const baseSmtp = getEffectiveSmtpConfig();
+  const row = getAdminRow();
+  const storeName = row?.store_name?.trim() || 'CrediCell Celulares';
+
+  const host = baseSmtp.envManaged ? baseSmtp.host : overrides?.host?.trim() || baseSmtp.host;
+  const portRaw = baseSmtp.envManaged
+    ? baseSmtp.port
+    : Number(overrides?.port ?? baseSmtp.port ?? 465);
+  const port = Number.isInteger(portRaw) && portRaw > 0 && portRaw <= 65535 ? portRaw : 465;
+  const secure = baseSmtp.envManaged
+    ? baseSmtp.secure
+    : overrides?.secure !== undefined
+      ? Boolean(overrides.secure)
+      : baseSmtp.secure;
+  const user = baseSmtp.envManaged ? baseSmtp.user : overrides?.user?.trim() || baseSmtp.user;
+  const pass = baseSmtp.envManaged
+    ? baseSmtp.pass
+    : overrides?.password?.trim() || baseSmtp.pass;
+  const fromRaw = baseSmtp.envManaged
+    ? baseSmtp.from
+    : overrides?.from?.trim() || baseSmtp.from || user;
+
+  const recipientCandidate = overrides?.to?.trim() || row?.admin_email?.trim() || user;
+  const recipient = normalizeEmail(recipientCandidate);
+
+  if (!host || !user || !pass) {
+    return {
+      ok: false,
+      message: 'Preencha servidor SMTP, porta, usuário e senha antes de testar a conexão.',
+      log: {
+        id: 0,
+        recipient: recipient || '',
+        subject: 'Teste de Conexão SMTP',
+        event_type: 'test',
+        status: 'pendente_smtp',
+        preview_text: 'Credenciais SMTP incompletas.',
+        error_message: 'Informe host, porta, usuário e senha SMTP.',
+        created_at: new Date().toISOString(),
+      },
+    };
+  }
+
+  if (!isValidEmail(recipient)) {
+    return {
+      ok: false,
+      message: 'Informe um e-mail de destino válido para receber a verificação.',
+      log: {
+        id: 0,
+        recipient,
+        subject: 'Teste de Conexão SMTP',
+        event_type: 'test',
+        status: 'erro',
+        preview_text: 'E-mail de destino inválido.',
+        error_message: 'Endereço de e-mail de destino inválido.',
+        created_at: new Date().toISOString(),
+      },
+    };
+  }
+
+  const content = buildEventEmailContent({
+    storeName,
+    eventType: 'test',
+    title: 'Verificação de Conexão SMTP',
+    summary:
+      'Conexão SMTP validada com sucesso! Este e-mail confirma que os envios em tempo real da loja estão funcionando.',
+    rows: [
+      { label: 'Loja', value: storeName },
+      { label: 'Servidor SMTP', value: `${host}:${port} (${secure ? 'SSL/TLS' : 'STARTTLS'})` },
+      { label: 'Remetente', value: fromRaw },
+      { label: 'Destinatário', value: recipient },
+      { label: 'Horário', value: new Date().toLocaleString('pt-BR') },
+    ],
+  });
+
+  const now = new Date().toISOString();
+  const previewText = content.text.slice(0, 320);
+  let status: 'enviado' | 'erro' = 'erro';
+  let errorMessage: string | null = null;
+
+  try {
+    const transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure,
+      auth: { user, pass },
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
+    });
+
+    await transporter.verify();
+
+    const fromAddress = fromRaw.includes('<')
+      ? fromRaw
+      : `"${storeName.replaceAll('"', '')}" <${fromRaw}>`;
+    await transporter.sendMail({
+      from: fromAddress,
+      to: recipient,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+    });
+    status = 'enviado';
+  } catch (err) {
+    status = 'erro';
+    errorMessage = (err as Error).message.slice(0, 220);
+  }
+
+  const info = db
+    .prepare(
+      `INSERT INTO email_logs (recipient, subject, event_type, status, preview_text, error_message, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(recipient, content.subject, 'test', status, previewText, errorMessage, now);
+
+  const log: EmailLogItem = {
+    id: Number(info.lastInsertRowid),
+    recipient,
+    subject: content.subject,
+    event_type: 'test',
+    status,
+    preview_text: previewText,
+    error_message: errorMessage,
+    created_at: now,
+  };
+
+  return {
+    ok: status === 'enviado',
+    message:
+      status === 'enviado'
+        ? `Conexão SMTP validada e e-mail de verificação enviado para ${recipient}.`
+        : errorMessage || 'Falha ao conectar ao servidor SMTP.',
+    log,
+  };
+}
+
 function shouldSendStoreEvent(
   eventType: EmailEventType,
   prefs: EmailRealtimePreferences,

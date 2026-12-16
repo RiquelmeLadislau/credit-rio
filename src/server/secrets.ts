@@ -3,11 +3,41 @@ import { getDb } from './db.js';
 
 const RUNTIME_SECRET = crypto.randomBytes(32);
 
+function getServerlessEnvKey(): Buffer | null {
+  const isServerless = Boolean(
+    process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME,
+  );
+  if (!isServerless) return null;
+
+  const envMaterial = [
+    process.env.ADMIN_PASSCODE?.trim() ?? '',
+    process.env.ADMIN_RECOVERY_KEY?.trim() ?? '',
+    process.env.SMTP_PASS?.trim() ?? '',
+    process.env.GEMINI_API_KEY?.trim() ?? '',
+    process.env.VERCEL_PROJECT_ID?.trim() ?? '',
+    process.env.VERCEL_ORG_ID?.trim() ?? '',
+    process.env.VERCEL_DEPLOYMENT_ID?.trim() ?? '',
+  ].filter(Boolean);
+
+  if (envMaterial.length === 0) return null;
+
+  return crypto
+    .createHash('sha256')
+    .update(`credicell-serverless-session:${envMaterial.join('|')}`)
+    .digest();
+}
+
 export function getSigningKey(): Buffer {
   const envSecret = process.env.SESSION_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) {
     return crypto.createHash('sha256').update(envSecret).digest();
   }
+
+  const serverlessKey = getServerlessEnvKey();
+  if (serverlessKey) {
+    return serverlessKey;
+  }
+
   try {
     const db = getDb();
     const row = db
