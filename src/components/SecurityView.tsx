@@ -30,6 +30,7 @@ import {
 import type { EmailLogItem, EmailRealtimePreferences } from '../shared/types';
 import { formatDateBR } from '../shared/validators';
 import { CollectionTemplatesSection } from './CollectionTemplatesSection';
+import { WhatsappAutomationSection } from './WhatsappAutomationSection';
 
 interface SecurityViewProps {
   uid: string;
@@ -873,6 +874,14 @@ export function SecurityView({
         initialTemplates={snapshot.storeConfig.collectionTemplates}
         onNotify={onNotify}
         onChanged={onRefresh}
+      />
+
+      {/* Dedicated WhatsApp Automatic Overdue Reminders Section */}
+      <WhatsappAutomationSection
+        uid={uid}
+        snapshot={snapshot}
+        onRefresh={onRefresh}
+        onNotify={onNotify}
       />
 
       {/* Audit Log */}

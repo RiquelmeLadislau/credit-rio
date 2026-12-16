@@ -330,6 +330,79 @@
         "created_at",
         "createdAt"
       ]
+    },
+    "WhatsappAutomationConfig": {
+      "title": "WhatsappAutomationConfig",
+      "description": "Configuração privada de disparo automático de lembretes WhatsApp para parcelas vencidas e token criptografado.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "enabled": { "type": "boolean" },
+        "dispatchMode": { "type": "string", "enum": ["webhook", "assisted_wa"] },
+        "sendTime": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "minDaysOverdue": { "type": "integer" },
+        "maxDaysOverdue": { "type": "integer" },
+        "cooldownDays": { "type": "integer" },
+        "maxDailyDispatches": { "type": "integer" },
+        "skipWeekends": { "type": "boolean" },
+        "webhookUrl": { "type": "string", "maxLength": 500 },
+        "encryptedWebhookToken": { "type": "string", "maxLength": 1000 },
+        "configured": { "type": "boolean" },
+        "lastAutoRunDate": { "type": "string", "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "enabled",
+        "dispatchMode",
+        "sendTime",
+        "minDaysOverdue",
+        "maxDaysOverdue",
+        "cooldownDays",
+        "maxDailyDispatches",
+        "skipWeekends",
+        "webhookUrl",
+        "encryptedWebhookToken",
+        "configured",
+        "lastAutoRunDate",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WhatsappLog": {
+      "title": "WhatsappLog",
+      "description": "Registro imutável de lembretes de cobrança via WhatsApp disparados para parcelas vencidas.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "installment_id": { "type": "integer" },
+        "contract_code": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "client_name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "phone": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "days_overdue": { "type": "integer" },
+        "channel_mode": { "type": "string", "enum": ["webhook", "assisted_wa", "test"] },
+        "status": { "type": "string", "enum": ["enviado", "aberto_wa", "erro"] },
+        "message_preview": { "type": "string", "maxLength": 500 },
+        "error_message": { "type": "string", "maxLength": 300 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "installment_id",
+        "contract_code",
+        "client_name",
+        "phone",
+        "days_overdue",
+        "channel_mode",
+        "status",
+        "message_preview",
+        "created_at",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -372,6 +445,14 @@
     "/stores/{storeUid}/emailLogs/{emailLogId}": {
       "schema": { "$ref": "#/entities/EmailLog" },
       "description": "Histórico imutável de disparos de e-mail da loja."
+    },
+    "/stores/{storeUid}/private/whatsappAutomation": {
+      "schema": { "$ref": "#/entities/WhatsappAutomationConfig" },
+      "description": "Configuração privada de automação de lembretes WhatsApp da loja."
+    },
+    "/stores/{storeUid}/whatsappLogs/{whatsappLogId}": {
+      "schema": { "$ref": "#/entities/WhatsappLog" },
+      "description": "Histórico imutável de disparos de cobrança via WhatsApp para controle de cooldown e auditoria."
     }
   }
 }

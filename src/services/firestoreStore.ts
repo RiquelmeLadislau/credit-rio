@@ -47,6 +47,9 @@ import type {
   PaymentHistoryItem,
   Product,
   RateMode,
+  WhatsappAutomationSettings,
+  WhatsappDispatchLogItem,
+  WhatsappOverdueCandidate,
 } from '../shared/types';
 import {
   cleanCpf,
@@ -57,6 +60,12 @@ import {
   getTodayIsoDate,
   isValidCpf,
 } from '../shared/validators';
+import {
+  createDefaultWhatsappAutomation,
+  normalizeWhatsappAutomationDoc,
+  selectOverdueInstallmentsForReminder,
+  validateWhatsappAutomationPayload,
+} from '../shared/whatsappAutomation';
 
 let idSeq = 0;
 let lastIdMs = 0;
@@ -95,9 +104,15 @@ export interface SmtpConfigDoc {
   configured: boolean;
 }
 
+export interface WhatsappAutomationConfigDoc extends WhatsappAutomationSettings {
+  ownerUid: string;
+  encryptedWebhookToken: string;
+}
+
 export interface StoreSnapshot {
   storeConfig: StoreConfigDoc;
   smtpConfig: SmtpConfigDoc;
+  whatsappAutomation: WhatsappAutomationConfigDoc;
   devices: Device[];
   products: Product[];
   rawClients: Client[];
@@ -107,6 +122,7 @@ export interface StoreSnapshot {
   payments: PaymentHistoryItem[];
   auditLogs: AuditLog[];
   emailLogs: EmailLogItem[];
+  whatsappLogs: WhatsappDispatchLogItem[];
   dashboard: DashboardData;
 }
 
@@ -136,6 +152,14 @@ function defaultSmtpConfig(uid: string): SmtpConfigDoc {
     from: '',
     encryptedPassword: '',
     configured: false,
+  };
+}
+
+function defaultWhatsappAutomationDoc(uid: string): WhatsappAutomationConfigDoc {
+  return {
+    ...createDefaultWhatsappAutomation(),
+    ownerUid: uid,
+    encryptedWebhookToken: '',
   };
 }
 
@@ -402,6 +426,7 @@ export async function dispatchRealtimeEmail(params: {
 export function computeStoreDerivedState(params: {
   storeConfig: StoreConfigDoc;
   smtpConfig: SmtpConfigDoc;
+  whatsappAutomation: WhatsappAutomationConfigDoc;
   devices: Device[];
   products: Product[];
   rawClients: Client[];
@@ -410,6 +435,7 @@ export function computeStoreDerivedState(params: {
   rawPayments: PaymentHistoryItem[];
   auditLogs: AuditLog[];
   emailLogs: EmailLogItem[];
+  whatsappLogs: WhatsappDispatchLogItem[];
 }): StoreSnapshot {
   const today = getTodayIsoDate();
   const currentMonth = today.slice(0, 7);
@@ -574,6 +600,7 @@ export function computeStoreDerivedState(params: {
   return {
     storeConfig: params.storeConfig,
     smtpConfig: params.smtpConfig,
+    whatsappAutomation: params.whatsappAutomation,
     devices,
     products,
     rawClients,
@@ -583,6 +610,7 @@ export function computeStoreDerivedState(params: {
     payments,
     auditLogs: [...params.auditLogs].sort((a, b) => b.id - a.id).slice(0, 120),
     emailLogs: [...params.emailLogs].sort((a, b) => b.id - a.id).slice(0, 30),
+    whatsappLogs: [...params.whatsappLogs].sort((a, b) => b.id - a.id).slice(0, 80),
     dashboard,
   };
 }
@@ -611,21 +639,24 @@ export async function loadStoreSnapshot(user: User): Promise<StoreSnapshot> {
     handleFirestoreError(err, OperationType.GET, `stores/${uid}/private/smtp`);
   }
 
-  const [devices, products, rawClients, rawContracts, rawInstallments, rawPayments, auditLogs, emailLogs] =
-    await Promise.all([
-      listOwnerSubcollection<Device>(uid, 'devices'),
-      listOwnerSubcollection<Product>(uid, 'products'),
-      listOwnerSubcollection<Client>(uid, 'clients'),
-      listOwnerSubcollection<Contract>(uid, 'contracts'),
-      listOwnerSubcollection<Installment>(uid, 'installments'),
-      listOwnerSubcollection<PaymentHistoryItem>(uid, 'payments'),
-      listOwnerSubcollection<AuditLog>(uid, 'auditLogs'),
-      listOwnerSubcollection<EmailLogItem>(uid, 'emailLogs'),
-    ]);
+  let whatsappAutomation = defaultWhatsappAutomationDoc(uid);
+  try {
+    const waSnap = await getDoc(doc(db, 'stores', uid, 'private', 'whatsappAutomation'));
+    if (waSnap.exists()) {
+      const d = waSnap.data() as Record<string, unknown>;
+      const normalized = normalizeWhatsappAutomationDoc(d);
+      whatsappAutomation = {
+        ...normalized,
+        ownerUid: uid,
+        encryptedWebhookToken:
+          typeof d.encryptedWebhookToken === 'string' ? d.encryptedWebhookToken : '',
+      };
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `stores/${uid}/private/whatsappAutomation`);
+  }
 
-  return computeStoreDerivedState({
-    storeConfig,
-    smtpConfig,
+  const [
     devices,
     products,
     rawClients,
@@ -634,6 +665,32 @@ export async function loadStoreSnapshot(user: User): Promise<StoreSnapshot> {
     rawPayments,
     auditLogs,
     emailLogs,
+    whatsappLogs,
+  ] = await Promise.all([
+    listOwnerSubcollection<Device>(uid, 'devices'),
+    listOwnerSubcollection<Product>(uid, 'products'),
+    listOwnerSubcollection<Client>(uid, 'clients'),
+    listOwnerSubcollection<Contract>(uid, 'contracts'),
+    listOwnerSubcollection<Installment>(uid, 'installments'),
+    listOwnerSubcollection<PaymentHistoryItem>(uid, 'payments'),
+    listOwnerSubcollection<AuditLog>(uid, 'auditLogs'),
+    listOwnerSubcollection<EmailLogItem>(uid, 'emailLogs'),
+    listOwnerSubcollection<WhatsappDispatchLogItem>(uid, 'whatsappLogs'),
+  ]);
+
+  return computeStoreDerivedState({
+    storeConfig,
+    smtpConfig,
+    whatsappAutomation,
+    devices,
+    products,
+    rawClients,
+    rawContracts,
+    rawInstallments,
+    rawPayments,
+    auditLogs,
+    emailLogs,
+    whatsappLogs,
   });
 }
 
@@ -1671,11 +1728,307 @@ export async function saveSmtpConfigInStore(params: {
   }
 }
 
+export async function recordWhatsappLogDoc(
+  uid: string,
+  item: Omit<WhatsappDispatchLogItem, 'id'> & { id?: number },
+): Promise<WhatsappDispatchLogItem> {
+  const id = item.id && item.id > 0 ? item.id : nextNumericId();
+  const path = `stores/${uid}/whatsappLogs/${id}`;
+  const createdAtIso = item.created_at || new Date().toISOString();
+  const payload: WhatsappDispatchLogItem = {
+    id,
+    installment_id: Math.max(0, Math.trunc(Number(item.installment_id) || 0)),
+    contract_code: String(item.contract_code || 'CRD').slice(0, 40),
+    client_name: String(item.client_name || 'Cliente').slice(0, 140),
+    phone: String(item.phone || '—').slice(0, 30),
+    days_overdue: Math.max(0, Math.min(10000, Math.trunc(Number(item.days_overdue) || 0))),
+    channel_mode: item.channel_mode,
+    status: item.status,
+    message_preview: String(item.message_preview || '').slice(0, 500),
+    error_message: item.error_message ? String(item.error_message).slice(0, 300) : null,
+    created_at: createdAtIso,
+  };
+  try {
+    await setDoc(doc(db, 'stores', uid, 'whatsappLogs', String(id)), {
+      ...payload,
+      ownerUid: uid,
+      createdAt: serverTimestamp(),
+    });
+    return payload;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function saveWhatsappAutomationInStore(params: {
+  uid: string;
+  current: WhatsappAutomationConfigDoc;
+  input: {
+    enabled: boolean;
+    dispatchMode: 'webhook' | 'assisted_wa';
+    sendTime: string;
+    minDaysOverdue: number;
+    maxDaysOverdue: number;
+    cooldownDays: number;
+    maxDailyDispatches: number;
+    skipWeekends: boolean;
+    webhookUrl: string;
+    webhookToken?: string;
+    clearToken?: boolean;
+  };
+}): Promise<WhatsappAutomationConfigDoc> {
+  const validated = validateWhatsappAutomationPayload(params.input);
+
+  let encryptedWebhookToken = params.current.encryptedWebhookToken || '';
+  if (params.input.clearToken) {
+    encryptedWebhookToken = '';
+  } else if (typeof params.input.webhookToken === 'string' && params.input.webhookToken.trim().length > 0) {
+    const sealed = await apiRequest<{ encryptedToken: string }>('/api/security/whatsapp/seal', {
+      method: 'POST',
+      body: JSON.stringify({ token: params.input.webhookToken.trim() }),
+    });
+    encryptedWebhookToken = sealed.encryptedToken;
+  }
+
+  const configured =
+    validated.dispatchMode === 'webhook' ? Boolean(validated.webhookUrl) : true;
+  const lastAutoRunDate = params.current.lastAutoRunDate || '';
+
+  const nextDoc: WhatsappAutomationConfigDoc = {
+    ownerUid: params.uid,
+    enabled: validated.enabled,
+    dispatchMode: validated.dispatchMode,
+    sendTime: validated.sendTime,
+    minDaysOverdue: validated.minDaysOverdue,
+    maxDaysOverdue: validated.maxDaysOverdue,
+    cooldownDays: validated.cooldownDays,
+    maxDailyDispatches: validated.maxDailyDispatches,
+    skipWeekends: validated.skipWeekends,
+    webhookUrl: validated.webhookUrl,
+    hasWebhookToken: Boolean(encryptedWebhookToken),
+    encryptedWebhookToken,
+    configured,
+    lastAutoRunDate,
+  };
+
+  const waRef = doc(db, 'stores', params.uid, 'private', 'whatsappAutomation');
+  const path = `stores/${params.uid}/private/whatsappAutomation`;
+
+  try {
+    const existing = await getDoc(waRef);
+    if (existing.exists()) {
+      await updateDoc(waRef, {
+        enabled: nextDoc.enabled,
+        dispatchMode: nextDoc.dispatchMode,
+        sendTime: nextDoc.sendTime,
+        minDaysOverdue: nextDoc.minDaysOverdue,
+        maxDaysOverdue: nextDoc.maxDaysOverdue,
+        cooldownDays: nextDoc.cooldownDays,
+        maxDailyDispatches: nextDoc.maxDailyDispatches,
+        skipWeekends: nextDoc.skipWeekends,
+        webhookUrl: nextDoc.webhookUrl,
+        encryptedWebhookToken: nextDoc.encryptedWebhookToken,
+        configured: nextDoc.configured,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(waRef, {
+        ownerUid: nextDoc.ownerUid,
+        enabled: nextDoc.enabled,
+        dispatchMode: nextDoc.dispatchMode,
+        sendTime: nextDoc.sendTime,
+        minDaysOverdue: nextDoc.minDaysOverdue,
+        maxDaysOverdue: nextDoc.maxDaysOverdue,
+        cooldownDays: nextDoc.cooldownDays,
+        maxDailyDispatches: nextDoc.maxDailyDispatches,
+        skipWeekends: nextDoc.skipWeekends,
+        webhookUrl: nextDoc.webhookUrl,
+        encryptedWebhookToken: nextDoc.encryptedWebhookToken,
+        configured: nextDoc.configured,
+        lastAutoRunDate: nextDoc.lastAutoRunDate,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await createAuditEntry(
+      params.uid,
+      'ATUALIZACAO_COBRANCA_WHATSAPP_AUTO',
+      'seguranca',
+      1,
+      `Disparo automático WhatsApp para vencidas ${nextDoc.enabled ? 'ativado' : 'pausado'} (modo: ${
+        nextDoc.dispatchMode === 'webhook' ? 'Webhook HTTPS' : 'Fila Assistida'
+      }, atraso ${nextDoc.minDaysOverdue}-${nextDoc.maxDaysOverdue}d, carência ${nextDoc.cooldownDays}d).`,
+    );
+
+    return nextDoc;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function runOverdueWhatsappBatchInStore(params: {
+  uid: string;
+  snapshot: StoreSnapshot;
+  isAutomaticRun?: boolean;
+}): Promise<{
+  sentCount: number;
+  failedCount: number;
+  candidatesCount: number;
+}> {
+  const { uid, snapshot, isAutomaticRun = false } = params;
+  const wa = snapshot.whatsappAutomation;
+  if (wa.dispatchMode !== 'webhook' || !wa.webhookUrl) {
+    throw new Error('Configure uma URL HTTPS de Webhook/API WhatsApp antes de executar disparos em lote.');
+  }
+
+  const todayIso = getTodayIsoDate();
+  const selection = selectOverdueInstallmentsForReminder({
+    installments: snapshot.installments,
+    templates: snapshot.storeConfig.collectionTemplates,
+    settings: wa,
+    recentLogs: snapshot.whatsappLogs,
+    storeName: snapshot.storeConfig.storeName,
+    todayIso,
+  });
+
+  if (selection.eligibleToSend.length === 0) {
+    if (isAutomaticRun) {
+      const waRef = doc(db, 'stores', uid, 'private', 'whatsappAutomation');
+      const existing = await getDoc(waRef);
+      if (existing.exists()) {
+        await updateDoc(waRef, {
+          lastAutoRunDate: todayIso,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+    return { sentCount: 0, failedCount: 0, candidatesCount: 0 };
+  }
+
+  const res = await apiRequest<{
+    sentCount: number;
+    failedCount: number;
+    logs: Array<Omit<WhatsappDispatchLogItem, 'id'>>;
+  }>('/api/whatsapp/dispatch-overdue', {
+    method: 'POST',
+    body: JSON.stringify({
+      storeName: snapshot.storeConfig.storeName,
+      countryCode: snapshot.storeConfig.collectionTemplates.countryCode,
+      credentials: {
+        webhookUrl: wa.webhookUrl,
+        encryptedToken: wa.encryptedWebhookToken || undefined,
+      },
+      items: selection.eligibleToSend.map((c) => ({
+        installmentId: c.installmentId,
+        contractCode: c.contractCode,
+        clientName: c.clientName,
+        phone: c.normalizedPhone,
+        daysOverdue: c.daysOverdue,
+        amountRemaining: c.amountRemaining,
+        dueDate: c.dueDate,
+        message: c.message,
+      })),
+    }),
+  });
+
+  for (const logItem of res.logs) {
+    await recordWhatsappLogDoc(uid, logItem).catch(() => {});
+  }
+
+  if (isAutomaticRun) {
+    const waRef = doc(db, 'stores', uid, 'private', 'whatsappAutomation');
+    const existing = await getDoc(waRef);
+    if (existing.exists()) {
+      await updateDoc(waRef, {
+        lastAutoRunDate: todayIso,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }
+
+  await createAuditEntry(
+    uid,
+    isAutomaticRun ? 'DISPARO_AUTO_WHATSAPP_VENCIDAS' : 'DISPARO_LOTE_WHATSAPP_VENCIDAS',
+    'cobranca',
+    null,
+    `Lote WhatsApp (${isAutomaticRun ? 'automático' : 'manual'}): ${res.sentCount} enviado(s), ${res.failedCount} erro(s).`,
+  ).catch(() => {});
+
+  return {
+    sentCount: res.sentCount,
+    failedCount: res.failedCount,
+    candidatesCount: selection.eligibleToSend.length,
+  };
+}
+
+export async function logAssistedWhatsappDispatch(params: {
+  uid: string;
+  candidate: WhatsappOverdueCandidate;
+}): Promise<WhatsappDispatchLogItem> {
+  const { uid, candidate } = params;
+  const log = await recordWhatsappLogDoc(uid, {
+    installment_id: candidate.installmentId,
+    contract_code: candidate.contractCode || 'CRD',
+    client_name: candidate.clientName,
+    phone: candidate.normalizedPhone,
+    days_overdue: candidate.daysOverdue,
+    channel_mode: 'assisted_wa',
+    status: 'aberto_wa',
+    message_preview: candidate.message.slice(0, 400),
+    error_message: null,
+    created_at: new Date().toISOString(),
+  });
+
+  await createAuditEntry(
+    uid,
+    'ENVIO_ASSISTIDO_WHATSAPP',
+    'parcela',
+    candidate.installmentId,
+    `Lembrete WhatsApp iniciado para ${candidate.clientName} (${candidate.contractCode} · ${candidate.daysOverdue}d em atraso).`,
+  ).catch(() => {});
+
+  return log;
+}
+
+export async function logSampleWhatsappTest(params: {
+  uid: string;
+  phone: string;
+  daysOverdue: number;
+  message: string;
+}): Promise<WhatsappDispatchLogItem> {
+  const { uid, phone, daysOverdue, message } = params;
+  const log = await recordWhatsappLogDoc(uid, {
+    installment_id: 0,
+    contract_code: 'CRD-TESTE-01',
+    client_name: 'Teste no Meu Número',
+    phone: phone.slice(0, 30),
+    days_overdue: Math.max(0, Math.trunc(daysOverdue)),
+    channel_mode: 'test',
+    status: 'aberto_wa',
+    message_preview: message.slice(0, 400),
+    error_message: null,
+    created_at: new Date().toISOString(),
+  });
+
+  await createAuditEntry(
+    uid,
+    'TESTE_EXEMPLO_WHATSAPP',
+    'seguranca',
+    0,
+    `Exemplo de cobrança em atraso aberto no WhatsApp Web para ${phone}.`,
+  ).catch(() => {});
+
+  return log;
+}
+
 export async function exportStoreBackupJson(params: {
   uid: string;
   snapshot: StoreSnapshot;
 }): Promise<string> {
   const { uid, snapshot } = params;
+  const { encryptedWebhookToken: _omitToken, ...safeWhatsappAutomation } =
+    snapshot.whatsappAutomation;
   const exportPayload = {
     exportedAt: new Date().toISOString(),
     store: {
@@ -1684,6 +2037,7 @@ export async function exportStoreBackupJson(params: {
       emailRealtimeEnabled: snapshot.storeConfig.emailRealtimeEnabled,
       emailPrefs: snapshot.storeConfig.emailPrefs,
       collectionTemplates: snapshot.storeConfig.collectionTemplates,
+      whatsappAutomation: safeWhatsappAutomation,
     },
     devices: snapshot.devices,
     products: snapshot.products,
@@ -1691,6 +2045,7 @@ export async function exportStoreBackupJson(params: {
     contracts: snapshot.contracts,
     installments: snapshot.installments,
     payments: snapshot.payments,
+    whatsappLogs: snapshot.whatsappLogs,
   };
 
   const json = JSON.stringify(exportPayload, null, 2);

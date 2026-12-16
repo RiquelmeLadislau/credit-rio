@@ -277,3 +277,48 @@ export interface CollectionTemplatesSettings {
   sms: CollectionChannelTemplates;
 }
 
+export type WhatsappDispatchMode = 'webhook' | 'assisted_wa';
+
+export interface WhatsappAutomationSettings {
+  enabled: boolean;
+  dispatchMode: WhatsappDispatchMode;
+  sendTime: string;
+  minDaysOverdue: number;
+  maxDaysOverdue: number;
+  cooldownDays: number;
+  maxDailyDispatches: number;
+  skipWeekends: boolean;
+  webhookUrl: string;
+  hasWebhookToken: boolean;
+  configured: boolean;
+  lastAutoRunDate: string;
+}
+
+export interface WhatsappDispatchLogItem {
+  id: number;
+  installment_id: number;
+  contract_code: string;
+  client_name: string;
+  phone: string;
+  days_overdue: number;
+  channel_mode: WhatsappDispatchMode | 'test';
+  status: 'enviado' | 'aberto_wa' | 'erro';
+  message_preview: string;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface WhatsappOverdueCandidate {
+  installmentId: number;
+  contractCode: string;
+  clientName: string;
+  rawPhone: string;
+  normalizedPhone: string;
+  dueDate: string;
+  daysOverdue: number;
+  amountRemaining: number;
+  message: string;
+  whatsappUrl: string;
+  inCooldown: boolean;
+  lastSentAt: string | null;
+}

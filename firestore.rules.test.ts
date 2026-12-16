@@ -32,6 +32,8 @@ test('every collection in firebase-blueprint.json has an explicit match block in
     'match /payments/{paymentId}',
     'match /auditLogs/{logId}',
     'match /emailLogs/{emailLogId}',
+    'match /private/whatsappAutomation',
+    'match /whatsappLogs/{whatsappLogId}',
   ];
   assert.equal(Object.keys(blueprint.firestore).length, expectedMatches.length);
   for (const snippet of expectedMatches) {
@@ -60,5 +62,7 @@ test('Dirty Dozen 7-12: referential atomicity, terminal state locking, immutabil
   assert.ok(rulesText.includes("existing().status != 'quitado'"));
   assert.ok(rulesText.includes("existing().status != 'paga'"));
   assert.ok(rulesText.includes('allow update, delete: if false;'));
+  assert.ok(rulesText.includes('isValidWhatsappAutomation(incoming(), storeUid)'));
+  assert.ok(rulesText.includes('isValidWhatsappLog(incoming(), storeUid)'));
   assert.ok(!/allow\s+(read|list)\s*:\s*if\s+isSignedIn\(\)\s*;/.test(rulesText));
 });

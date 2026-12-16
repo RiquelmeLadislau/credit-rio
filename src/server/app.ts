@@ -73,6 +73,12 @@ import {
 } from './reports.js';
 import { encryptSecret } from './secrets.js';
 import { requireFirebaseAuth } from './firebaseAuth.js';
+import {
+  dispatchOverdueWhatsappBatch,
+  testWhatsappWebhookConnection,
+  type WhatsappOverdueItemInput,
+  type WhatsappWebhookCredentials,
+} from './whatsapp.js';
 
 function isSafeImageSrc(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -264,6 +270,61 @@ export function createApiApp(): express.Express {
       eventType: (message.eventType ?? 'info') as Parameters<typeof sendStatelessEmailNow>[0]['eventType'],
     });
     res.json({ ok: log.status === 'enviado', log });
+  });
+
+  app.post('/api/security/whatsapp/seal', requireFirebaseAuth, (req, res) => {
+    const { token } = (req.body ?? {}) as { token?: string };
+    if (typeof token !== 'string' || !token.trim()) {
+      res.status(400).json({ error: 'Informe o token do webhook para criptografar.' });
+      return;
+    }
+    res.json({ encryptedToken: encryptSecret(token.trim()) });
+  });
+
+  app.post('/api/security/whatsapp/test', requireFirebaseAuth, async (req, res) => {
+    const { storeName, testPhone, countryCode, customMessage, credentials } = (req.body ?? {}) as {
+      storeName?: string;
+      testPhone?: string;
+      countryCode?: string;
+      customMessage?: string;
+      credentials?: WhatsappWebhookCredentials;
+    };
+
+    const result = await testWhatsappWebhookConnection({
+      storeName: typeof storeName === 'string' ? storeName : 'CrediCell Celulares',
+      testPhone: typeof testPhone === 'string' ? testPhone : '',
+      countryCode: typeof countryCode === 'string' ? countryCode : '55',
+      customMessage: typeof customMessage === 'string' ? customMessage : undefined,
+      credentials: credentials ?? {},
+    });
+
+    res.json(result);
+  });
+
+  app.post('/api/whatsapp/dispatch-overdue', requireFirebaseAuth, async (req, res) => {
+    const { storeName, countryCode, credentials, items } = (req.body ?? {}) as {
+      storeName?: string;
+      countryCode?: string;
+      credentials?: WhatsappWebhookCredentials;
+      items?: WhatsappOverdueItemInput[];
+    };
+
+    if (!Array.isArray(items)) {
+      res.status(400).json({ error: 'Lista de parcelas vencidas inválida para disparo.' });
+      return;
+    }
+
+    try {
+      const result = await dispatchOverdueWhatsappBatch({
+        storeName: typeof storeName === 'string' ? storeName : 'CrediCell Celulares',
+        countryCode: typeof countryCode === 'string' ? countryCode : '55',
+        credentials: credentials ?? {},
+        items,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   app.use('/api', async (req, _res, next) => {

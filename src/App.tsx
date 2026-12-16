@@ -28,7 +28,14 @@ import { ThemeToggle } from './components/ThemeToggle';
 import { ToastContainer } from './components/ToastContainer';
 import { auth } from './firebase';
 import { useTheme } from './hooks/useTheme';
-import { ensureStoreProfile, loadStoreSnapshot, type StoreSnapshot } from './services/firestoreStore';
+import {
+  ensureStoreProfile,
+  loadStoreSnapshot,
+  runOverdueWhatsappBatchInStore,
+  type StoreSnapshot,
+} from './services/firestoreStore';
+import { getTodayIsoDate } from './shared/validators';
+import { isAutoRunWindowOpen } from './shared/whatsappAutomation';
 import {
   dismissToast,
   enqueueToast,
@@ -69,7 +76,7 @@ const NAV_GROUPS: Array<{
     heading: 'Gestão e Segurança',
     items: [
       { id: 'reports', label: 'Relatórios', subtitle: 'Exportação em PDF e Excel', icon: FileSpreadsheet },
-      { id: 'security', label: 'Configurações', subtitle: 'Backup na nuvem, e-mail e histórico', icon: ShieldCheck },
+      { id: 'security', label: 'Configurações', subtitle: 'Backup, e-mail e disparo WhatsApp', icon: ShieldCheck },
     ],
   },
 ];
@@ -81,6 +88,7 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [verifiedNonce, setVerifiedNonce] = useState(0);
   const welcomedUidRef = useRef<string | null>(null);
+  const autoWhatsappRunKeyRef = useRef<string | null>(null);
 
   const [snapshot, setSnapshot] = useState<StoreSnapshot | null>(null);
   const [loadingData, setLoadingData] = useState(false);
@@ -180,6 +188,36 @@ export default function App() {
           durationMs: 4000,
         });
       }
+
+      const todayIso = getTodayIsoDate();
+      const autoRunKey = `${activeUser.uid}:${todayIso}`;
+      if (
+        autoWhatsappRunKeyRef.current !== autoRunKey &&
+        isAutoRunWindowOpen({
+          settings: nextSnapshot.whatsappAutomation,
+          todayIso,
+        })
+      ) {
+        autoWhatsappRunKeyRef.current = autoRunKey;
+        void runOverdueWhatsappBatchInStore({
+          uid: activeUser.uid,
+          snapshot: nextSnapshot,
+          isAutomaticRun: true,
+        })
+          .then(async (res) => {
+            if (res.candidatesCount > 0) {
+              notify(
+                `Disparo automático WhatsApp: ${res.sentCount} lembrete(s) enviado(s) para parcelas vencidas.`,
+                res.failedCount > 0 && res.sentCount === 0 ? 'error' : 'success',
+              );
+            }
+            const refreshed = await loadStoreSnapshot(activeUser).catch(() => null);
+            if (refreshed) setSnapshot(refreshed);
+          })
+          .catch(() => {
+            // keep session smooth even if external webhook temporarily unreachable
+          });
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro ao carregar dados da loja.', 'error');
     } finally {
@@ -206,6 +244,7 @@ export default function App() {
     setToasts([]);
     setActiveTab('dashboard');
     welcomedUidRef.current = null;
+    autoWhatsappRunKeyRef.current = null;
   }
 
   if (!authReady) {
